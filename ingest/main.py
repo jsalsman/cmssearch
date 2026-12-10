@@ -12,6 +12,7 @@ Run modes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import shutil
@@ -31,6 +32,7 @@ from ingest.diff_and_sync import (
 )
 from ingest.manifest import fetch_cms_manifest, has_release_changed, validate_manifest
 from ingest.pages_deploy import deploy_cloudflare_pages
+from ingest.region import resolve_region_scope
 from ingest.sample_data import generate_sample_release
 from ingest.storage import auto_detect_state_store
 from ingest.transform import run_transform
@@ -73,6 +75,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run ingest even if the CMS manifest release date & checksums match the last successful run.",
     )
     parser.add_argument(
+        "--county-fips",
+        default=None,
+        help="Limit the ingest to these county FIPS codes, comma-separated (e.g. 06085 = Santa Clara County, CA). "
+        "Overrides INGEST_COUNTY_FIPS; pass an empty string for nationwide.",
+    )
+    parser.add_argument(
+        "--zip5",
+        default=None,
+        help="Limit the ingest to these 5-digit ZIP codes, comma-separated. Overrides INGEST_ZIP5_FILTER.",
+    )
+    parser.add_argument(
         "--release-date",
         type=str,
         default="2026-12-02",
@@ -88,6 +101,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
     config.local_d1 = bool(args.local_d1 or args.local_d1_sqlite is not None)
     config.local_d1_sqlite_path = args.local_d1_sqlite
     config.force = bool(args.force)
+    if args.county_fips is not None:
+        config.region_county_fips = args.county_fips.strip()
+    if args.zip5 is not None:
+        config.region_zip5 = args.zip5.strip()
+    config.region_scope = resolve_region_scope(
+        config.region_county_fips, config.region_zip5, cache_dir=config.work_dir / "region"
+    )
 
     store = auto_detect_state_store(
         gcs_bucket="" if config.sample_mode else config.gcs_bucket,
@@ -131,6 +151,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
             manifest_url=config.cms_manifest_url,
         )
     validate_manifest(manifest)
+    if config.region_scope.active:
+        # A different scope is a different dataset: fold it into the hash so D1/Pages/snapshots re-sync.
+        manifest.manifest_hash = hashlib.sha256(
+            f"{manifest.manifest_hash}|{config.region_scope.scope_key()}".encode("utf-8")
+        ).hexdigest()
 
     logger.info(
         "Manifest release_date=%s hash=%s resources=%d",

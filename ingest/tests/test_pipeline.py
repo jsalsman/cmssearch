@@ -739,3 +739,63 @@ def test_fetch_cms_manifest_from_spa_runtime_config(monkeypatch) -> None:
     # A size change in any file must change the manifest hash (no per-file dates or checksums in this shape)
     files["02-Location.ndjson"]["compressed_bytes"] += 1
     assert man.fetch_cms_manifest("https://directory.cms.gov/downloads").manifest_hash != m.manifest_hash
+
+
+def test_region_scope_parses_dominant_county_and_filters_transform(tmp_path: Path) -> None:
+    """A ZIP/county scope keeps only in-scope locations and prunes national reference rows to what they use."""
+    from ingest.config import IngestConfig
+    from ingest.region import RegionScope, parse_county_zip5s
+    from ingest.sample_data import generate_sample_release
+    from ingest.storage import StateStore
+    from ingest.transform import run_transform
+
+    rel = (
+        "OID_ZCTA5_20|GEOID_ZCTA5_20|NAMELSAD_ZCTA5_20|GEOID_COUNTY_20|NAMELSAD_COUNTY_20|AREALAND_PART\n"
+        "1|95112|ZCTA5 95112|06085|Santa Clara County|9000\n"
+        "2|94303|ZCTA5 94303|06081|San Mateo County|4000\n"
+        "2|94303|ZCTA5 94303|06085|Santa Clara County|6000\n"
+        "3|94025|ZCTA5 94025|06081|San Mateo County|8000\n"
+        "3|94025|ZCTA5 94025|06085|Santa Clara County|10\n"
+    )
+    zips, names = parse_county_zip5s(rel, {"06085"})
+    assert zips == {"95112", "94303"}  # 94025 is mostly San Mateo, so it stays out
+    assert names == {"06085": "Santa Clara County"}
+
+    manifest = generate_sample_release(tmp_path / "sample", release_date="2026-12-02")
+    cfg = IngestConfig.from_env()
+    cfg.sample_mode = True
+    cfg.work_dir = tmp_path / "work"
+    cfg.plans_web_out = tmp_path / "plans.json"
+    cfg.web_dist_dir = tmp_path / "no-dist"
+    cfg.region_scope = RegionScope(zip5s=frozenset({"02114"}), label="Beacon Hill test")
+    store = StateStore(local_dir=tmp_path / "state")
+    summary = run_transform(manifest, cfg, store, tmp_path / "snap")
+
+    import duckdb
+
+    con = duckdb.connect()
+    try:
+        snap = (tmp_path / "snap").as_posix()
+        zips_seen = {r[0] for r in con.execute(f"SELECT DISTINCT zip FROM '{snap}/locations.parquet'").fetchall()}
+        assert zips_seen == {"02114"}
+        loc_ids = {r[0] for r in con.execute(f"SELECT fhir_id FROM '{snap}/locations.parquet'").fetchall()}
+        assert loc_ids == {"loc-mgh-main", "loc-mgh-heart", "loc-boston-eye"}
+        orphan_pracs = con.execute(
+            f"SELECT COUNT(*) FROM '{snap}/practitioners.parquet' p "
+            f"WHERE p.id NOT IN (SELECT practitioner_id FROM '{snap}/location_practitioners.parquet')"
+        ).fetchone()[0]
+        assert orphan_pracs == 0
+        orgs = {r[0] for r in con.execute(f"SELECT id FROM '{snap}/organizations.parquet'").fetchall()}
+        assert orgs <= {"org-mgh", "org-boston-eye"} and orgs
+        orphan_nets = con.execute(
+            f"SELECT COUNT(*) FROM '{snap}/networks.parquet' n "
+            f"WHERE n.id NOT IN (SELECT network_id FROM '{snap}/location_networks.parquet')"
+        ).fetchone()[0]
+        assert orphan_nets == 0
+    finally:
+        con.close()
+    assert summary["table_counts"]["locations"] == 3
+
+    plans = json.loads((tmp_path / "plans.json").read_text(encoding="utf-8"))
+    assert plans["region"]["label"] == "Beacon Hill test"
+    assert 42.3 < plans["region"]["lat"] < 42.4 and -71.1 < plans["region"]["lon"] < -71.0

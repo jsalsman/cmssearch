@@ -7,7 +7,7 @@ import {
   type PlanSuggestion,
   type SpecialtySuggestion,
 } from "./data/reference";
-import { DEFAULT_STATE, readStateFromUrl, writeStateToUrl } from "./state/urlState";
+import { DEFAULT_STATE, readStateFromUrl, urlHasViewport, writeStateToUrl } from "./state/urlState";
 import type { AppFilterState, LocationPin, SearchMatch, ZctaEntry } from "./types";
 
 interface ComboboxController<T> {
@@ -207,6 +207,21 @@ async function bootstrap(): Promise<void> {
     metaReleaseEl.textContent = `CMS NPD Release: ${metaResult.release_date}`;
   } else {
     metaReleaseEl.textContent = "CMS NPD Release: local preview";
+  }
+
+  // Region-scoped release (e.g. one county): open on its data unless the URL pins a view
+  const region = refData.plans.region;
+  if (
+    region &&
+    !urlHasViewport() &&
+    Number.isFinite(region.lat) &&
+    Number.isFinite(region.lon) &&
+    Math.abs(region.lat) <= 85 &&
+    Math.abs(region.lon) <= 180
+  ) {
+    state.lat = region.lat;
+    state.lon = region.lon;
+    if (Number.isFinite(region.zoom) && region.zoom >= 3 && region.zoom <= 18) state.zoom = region.zoom;
   }
 
   // Hydrate initial ZIP origin if URL passed ?zip= without olat/olon

@@ -6,6 +6,10 @@ import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ingest.region import RegionScope
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -54,6 +58,12 @@ class IngestConfig:
     census_geocoder_enabled: bool = True
     census_batch_size: int = 1000
 
+    # Optional geographic scope (empty = nationwide). County FIPS codes and/or explicit 5-digit ZIPs.
+    region_county_fips: str = ""
+    region_zip5: str = ""
+    # Resolved at runtime by ingest.region.resolve_region_scope(); None or inactive = nationwide.
+    region_scope: "RegionScope | None" = None
+
     # Runtime flags
     sample_mode: bool = False
     skip_pages_deploy: bool = False
@@ -90,4 +100,6 @@ class IngestConfig:
             census_geocoder_enabled=os.environ.get("CENSUS_GEOCODER_ENABLED", "true").lower()
             not in ("0", "false", "no"),
             pages_branch=os.environ.get("CLOUDFLARE_PAGES_BRANCH", "main").strip(),
+            region_county_fips=os.environ.get("INGEST_COUNTY_FIPS", "").strip(),
+            region_zip5=os.environ.get("INGEST_ZIP5_FILTER", "").strip(),
         )

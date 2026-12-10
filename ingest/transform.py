@@ -265,7 +265,12 @@ def _ingest_organizations(con: duckdb.DuckDBPyConnection, path: Path, batch_size
     return count
 
 
-def _ingest_locations(con: duckdb.DuckDBPyConnection, path: Path, batch_size: int = 50000) -> int:
+def _ingest_locations(
+    con: duckdb.DuckDBPyConnection,
+    path: Path,
+    batch_size: int = 50000,
+    zip5_scope: frozenset[str] | None = None,
+) -> int:
     schema = pa.schema(
         [
             ("fhir_id", pa.string()),
@@ -299,6 +304,8 @@ def _ingest_locations(con: duckdb.DuckDBPyConnection, path: Path, batch_size: in
         state = str(addr.get("state") or "").strip().upper()[:2]
         raw_zip = str(addr.get("postalCode") or "").strip()
         zip5 = normalize_zip5(raw_zip)
+        if zip5_scope is not None and zip5 not in zip5_scope:
+            continue
 
         phone = ""
         for tc in rec.get("telecom") or []:
@@ -696,9 +703,15 @@ def run_transform(
         # Stream each required .ndjson.zst release file (supporting multi-file shards)
         # Immediately unlink downloaded remote .zst files after ingest to keep Cloud Run /tmp tmpfs tiny.
         ingest_counts: dict[str, int] = {}
+        scope = config.region_scope
+        zip5_scope = scope.zip5s if scope is not None and scope.active else None
+
+        def _ingest_scoped_locations(c: duckdb.DuckDBPyConnection, p: Path) -> int:
+            return _ingest_locations(c, p, zip5_scope=zip5_scope)
+
         handlers = [
             ("01-Organization", _ingest_organizations),
-            ("02-Location", _ingest_locations),
+            ("02-Location", _ingest_scoped_locations),
             ("04-HealthcareService", _ingest_healthcare_services),
             ("05-InsurancePlan", _ingest_insurance_plans),
             ("06-Practitioner", _ingest_practitioners),
@@ -1040,6 +1053,24 @@ def run_transform(
             """
         )
 
+        if zip5_scope is not None:
+            # Region-scoped ingest: keep only reference rows reachable from in-scope locations, so the D1
+            # write volume scales with the region instead of the nation (7.6M practitioners, 2M orgs).
+            con.execute(
+                """
+                DELETE FROM practitioners
+                WHERE id NOT IN (SELECT DISTINCT practitioner_id FROM location_practitioners);
+                DELETE FROM organizations
+                WHERE id NOT IN (SELECT DISTINCT org_id FROM locations WHERE org_id IS NOT NULL);
+                DELETE FROM networks
+                WHERE id NOT IN (SELECT DISTINCT network_id FROM location_networks);
+                DELETE FROM plan_networks
+                WHERE network_id NOT IN (SELECT id FROM networks);
+                DELETE FROM insurance_plans
+                WHERE id NOT IN (SELECT DISTINCT plan_id FROM plan_networks);
+                """
+            )
+
         # Pre-aggregated FTS5 source table (1 row per location; practitioner_names capped at 8,000 chars
         # so no single hospital row can ever breach Cloudflare D1's hard 100 KB SQL statement limit).
         con.execute(
@@ -1112,7 +1143,7 @@ def run_transform(
             """
         ).fetchall()
 
-        plans_bundle = {
+        plans_bundle: dict[str, Any] = {
             "version": 1,
             "release_date": manifest.release_date,
             "plans": [
@@ -1134,6 +1165,17 @@ def run_transform(
                 for r in networks_rows
             ],
         }
+
+        if zip5_scope is not None:
+            # Tell the SPA where the data is, so the map opens on the region instead of the default view.
+            center = con.execute("SELECT MEDIAN(lat), MEDIAN(lon), COUNT(*) FROM locations").fetchone()
+            if center and center[2]:
+                plans_bundle["region"] = {
+                    "label": scope.label if scope is not None else "",
+                    "lat": round(float(center[0]), 5),
+                    "lon": round(float(center[1]), 5),
+                    "zoom": 11,
+                }
 
         config.plans_web_out.parent.mkdir(parents=True, exist_ok=True)
         config.plans_web_out.write_text(
