@@ -799,3 +799,66 @@ def test_region_scope_parses_dominant_county_and_filters_transform(tmp_path: Pat
     plans = json.loads((tmp_path / "plans.json").read_text(encoding="utf-8"))
     assert plans["region"]["label"] == "Beacon Hill test"
     assert 42.3 < plans["region"]["lat"] < 42.4 and -71.1 < plans["region"]["lon"] < -71.0
+
+
+def test_cms_network_shapes_roll_up_to_locations(tmp_path: Path) -> None:
+    """CMS NPD types networks as {"text": "ntwk"} and publishes practitioner network membership as roles with
+    no location; both must still yield networks, plans and location_networks rows."""
+    import duckdb
+    import zstandard as zstd
+
+    from ingest.config import IngestConfig
+    from ingest.region import RegionScope
+    from ingest.sample_data import NETWORK_REF_EXT, generate_sample_release
+    from ingest.storage import StateStore
+    from ingest.transform import run_transform
+
+    manifest = generate_sample_release(tmp_path / "sample", release_date="2026-12-02")
+
+    def append(key: str, records: list[dict]) -> None:
+        path = manifest.iter_files(key)[0].local_path
+        raw = zstd.ZstdDecompressor().stream_reader(path.open("rb")).read().decode("utf-8")
+        raw = raw.rstrip("\n") + "\n" + "".join(json.dumps(r) + "\n" for r in records)
+        path.write_bytes(zstd.ZstdCompressor().compress(raw.encode("utf-8")))
+
+    append("01-Organization", [
+        {"resourceType": "Organization", "id": "net-cms-text", "active": True,
+         "type": [{"text": "ntwk"}], "name": "CMS Text-Typed Network"},
+    ])
+    append("05-InsurancePlan", [
+        {"resourceType": "InsurancePlan", "id": "plan-cms", "status": "unknown", "name": "CMS Shape Plan",
+         "ownedBy": {"reference": "Organization/payer-aetna"},
+         "network": [{"reference": "Organization/net-cms-text"}]},
+    ])
+    append("07-PractitionerRole", [
+        {"resourceType": "PractitionerRole", "id": "role-net-only", "active": True,
+         "practitioner": {"reference": "Practitioner/prac-01"},
+         "extension": [{"url": NETWORK_REF_EXT, "valueReference": {"reference": "Organization/net-cms-text"}}]},
+    ])
+
+    cfg = IngestConfig.from_env()
+    cfg.sample_mode = True
+    cfg.work_dir = tmp_path / "work"
+    cfg.plans_web_out = tmp_path / "plans.json"
+    cfg.web_dist_dir = tmp_path / "no-dist"
+    cfg.region_scope = RegionScope(zip5s=frozenset({"02114"}), label="test")
+    run_transform(manifest, cfg, StateStore(local_dir=tmp_path / "state"), tmp_path / "snap")
+
+    snap = (tmp_path / "snap").as_posix()
+    con = duckdb.connect()
+    try:
+        net = con.execute(
+            f"SELECT id, payer_name FROM '{snap}/networks.parquet' WHERE fhir_id = 'net-cms-text'"
+        ).fetchone()
+        assert net is not None and net[1] == "Aetna"
+        linked = con.execute(
+            f"SELECT COUNT(*) FROM '{snap}/location_networks.parquet' ln "
+            f"JOIN '{snap}/locations.parquet' l ON l.id = ln.location_id "
+            f"WHERE l.fhir_id = 'loc-mgh-main' AND ln.network_id = {net[0]}"
+        ).fetchone()[0]
+        assert linked == 1
+        assert con.execute(
+            f"SELECT COUNT(*) FROM '{snap}/insurance_plans.parquet' WHERE fhir_id = 'plan-cms'"
+        ).fetchone()[0] == 1
+    finally:
+        con.close()
