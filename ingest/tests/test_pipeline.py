@@ -862,3 +862,123 @@ def test_cms_network_shapes_roll_up_to_locations(tmp_path: Path) -> None:
         ).fetchone()[0] == 1
     finally:
         con.close()
+
+
+def test_d1_client_write_budget_and_daily_limit_error(monkeypatch) -> None:
+    """rows_written is summed from D1 meta; the budget and Cloudflare's free-tier daily-limit error
+    both raise D1DailyLimitReached at once (no retry loop)."""
+    import httpx
+    import pytest
+
+    from ingest.diff_and_sync import CloudflareD1Client, D1DailyLimitReached
+
+    monkeypatch.setattr("ingest.diff_and_sync.time.sleep", lambda s: None)
+    req = httpx.Request("POST", "https://api.cloudflare.com/client/v4/accounts/acc/d1/database/db/query")
+    calls = {"n": 0}
+
+    client = CloudflareD1Client("acc", "tok", "db", requests_per_second=100.0, max_retries=3, rows_written_budget=10)
+    try:
+        def ok(url, headers=None, json=None):
+            calls["n"] += 1
+            return httpx.Response(
+                200,
+                json={"success": True, "result": [{"success": True, "results": [], "meta": {"rows_written": 6}}]},
+                request=req,
+            )
+
+        monkeypatch.setattr(client._client, "post", ok)
+        client.execute_sql("INSERT 1;")
+        client.execute_sql("INSERT 2;")
+        assert client.rows_written == 12
+        with pytest.raises(D1DailyLimitReached):
+            client.execute_sql("INSERT 3;")
+        assert calls["n"] == 2
+
+        client.rows_written_budget = 0
+        limit_body = {
+            "success": False,
+            "errors": [{"code": 7500, "message": "Your account has exceeded D1's free tier daily row write limit."}],
+        }
+        for status in (429, 400):
+            calls["n"] = 0
+            monkeypatch.setattr(
+                client._client,
+                "post",
+                lambda url, headers=None, json=None, status=status: (
+                    calls.__setitem__("n", calls["n"] + 1) or httpx.Response(status, json=limit_body, request=req)
+                ),
+            )
+            with pytest.raises(D1DailyLimitReached):
+                client.execute_sql("INSERT 4;")
+            assert calls["n"] == 1
+    finally:
+        client.close()
+
+
+def test_resumed_reconcile_skips_rows_d1_already_holds(tmp_path: Path, monkeypatch) -> None:
+    """A rerun after a paused sync (sync_in_progress=1, no trusted snapshot) rewrites nothing that already matches."""
+    from ingest.config import IngestConfig
+    from ingest.diff_and_sync import apply_diff_to_d1
+    from ingest.manifest import ReleaseManifest
+
+    state_dir = tmp_path / "state"
+    db_path = tmp_path / "resume.sqlite"
+    _init_sqlite_from_migration(db_path)
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(tmp_path / "work"))
+    args = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-02"])
+    assert run_pipeline(args) == 0
+    snap = _latest_snapshot_dir(state_dir)
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        with con:
+            con.execute("CREATE TABLE _writes (n INTEGER);")
+            for tbl in ("organizations", "locations", "practitioners", "location_practitioners", "networks"):
+                con.execute(
+                    f"CREATE TRIGGER _w_{tbl} AFTER UPDATE ON {tbl} BEGIN INSERT INTO _writes VALUES (1); END;"
+                )
+            # One genuinely changed row must still be written.
+            con.execute("UPDATE locations SET name = 'Stale Name' WHERE fhir_id = 'loc-boston-eye';")
+            con.execute("DELETE FROM _writes;")
+            con.execute("UPDATE release_meta SET sync_in_progress = 1 WHERE id = 1;")
+    finally:
+        con.close()
+
+    cfg = IngestConfig.from_env()
+    cfg.local_d1 = True
+    cfg.local_d1_sqlite_path = db_path
+    summary = apply_diff_to_d1(snap, None, ReleaseManifest(release_date="2026-12-02", manifest_hash="same"), cfg)
+    assert summary["locations_rtree"]["upserts"] == 0
+    assert summary["name_fts"]["upserts"] == 0
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM _writes").fetchone()[0] == 1
+        assert con.execute(
+            "SELECT name FROM locations WHERE fhir_id = 'loc-boston-eye'"
+        ).fetchone()[0] != "Stale Name"
+        assert con.execute("SELECT sync_in_progress FROM release_meta WHERE id = 1").fetchone()[0] == 0
+    finally:
+        con.close()
+
+
+def test_paused_d1_sync_exits_zero_without_vouching_for_snapshot(tmp_path: Path, monkeypatch) -> None:
+    """Reaching the daily D1 allowance ends the run with 0 (no Cloud Run retry) and records no completion state."""
+    import ingest.main as main_mod
+    from ingest.diff_and_sync import D1DailyLimitReached
+
+    state_dir = tmp_path / "state"
+    db_path = tmp_path / "paused.sqlite"
+    _init_sqlite_from_migration(db_path)
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(tmp_path / "work"))
+
+    def paused(**_kwargs):
+        raise D1DailyLimitReached("budget")
+
+    monkeypatch.setattr(main_mod, "apply_diff_to_d1", paused)
+    args = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-02"])
+    assert run_pipeline(args) == 0
+    assert not (state_dir / "state" / "d1_manifest.json").exists()
+    assert not (state_dir / "state" / "last_manifest.json").exists()

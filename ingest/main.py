@@ -23,6 +23,7 @@ from typing import Any
 from ingest.config import IngestConfig
 from ingest.diff_and_sync import (
     CloudflareD1Client,
+    D1DailyLimitReached,
     apply_diff_to_d1,
     ensure_remote_d1_schema,
     fetch_local_d1_release_meta,
@@ -203,6 +204,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     transform_summary: dict[str, Any]
     sync_summary: dict[str, Any]
+    d1_paused = False
 
     if can_resume_pages_only:
         logger.info(
@@ -272,17 +274,25 @@ def run_pipeline(args: argparse.Namespace) -> int:
             else:
                 logger.info("No existing D1 release_meta found; running initial load.")
 
-            sync_summary = apply_diff_to_d1(
-                new_snapshot_dir=new_snapshot_dir,
-                prev_snapshot_dir=prev_snapshot_dir if has_prev_snapshot else None,
-                manifest=manifest,
-                config=config,
-            )
+            try:
+                sync_summary = apply_diff_to_d1(
+                    new_snapshot_dir=new_snapshot_dir,
+                    prev_snapshot_dir=prev_snapshot_dir if has_prev_snapshot else None,
+                    manifest=manifest,
+                    config=config,
+                )
+            except D1DailyLimitReached as exc:
+                # Not a failure: rows already written stay, sync_in_progress stays 1, and the next run
+                # reconciles against D1 while skipping rows it already holds verbatim.
+                d1_paused = True
+                sync_summary = {"paused": str(exc)}
             if prev_snapshot_dir.exists():
                 shutil.rmtree(prev_snapshot_dir)
 
         # 6. Persist immutable snapshot + plans.json + state/d1_manifest.json (even if resuming after snapshot upload failure)
-        if not snapshot_already_persisted or config.force or not d1_already_synced:
+        if d1_paused:
+            pass  # D1 is incomplete for this manifest; persist nothing that would vouch for it.
+        elif not snapshot_already_persisted or config.force or not d1_already_synced:
             store.upload_directory(new_snapshot_dir, immutable_snapshot_prefix)
             if config.plans_web_out.exists():
                 store.upload_file(config.plans_web_out, plans_rel_path)
@@ -292,6 +302,18 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     # 7. Publish refreshed static SPA + Pages Functions (including updated plans.json) to Cloudflare Pages
     pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
+
+    if d1_paused:
+        # Pages now serves this region's plans.json/map center over the partially loaded D1.
+        logger.warning(
+            "D1 load for release %s (%s) is partial (daily write allowance reached). Pages deploy: %s. "
+            "Run the job again after 00:00 UTC (or let the daily schedule do it) to continue; exiting 0 so "
+            "Cloud Run does not retry into the same limit.",
+            manifest.release_date,
+            manifest.manifest_hash[:12],
+            "skipped" if pages_summary.get("skipped", False) else "done",
+        )
+        return 0
 
     # 8. Mark Pages deployment completed in D1 only when Pages actually deployed
     if not pages_summary.get("skipped", False):
@@ -315,7 +337,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
 def main() -> None:
     args = parse_args()
-    sys.exit(run_pipeline(args))
+    try:
+        sys.exit(run_pipeline(args))
+    except D1DailyLimitReached as exc:
+        # Hit outside the sync itself (schema bootstrap, release_meta read/write): nothing to retry today.
+        logger.warning("Cloudflare D1 daily limit reached (%s); run again after 00:00 UTC.", exc)
+        sys.exit(0)
 
 
 if __name__ == "__main__":
