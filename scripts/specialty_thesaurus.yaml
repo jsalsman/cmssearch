@@ -178,6 +178,45 @@ specialties:
   - id: 57
     nucc_code: "261QF0400X"
     display_name: "Federally Qualified Health Center (FQHC)"
+  - id: 58
+    nucc_code: "363L00000X"
+    display_name: "Nurse Practitioner"
+  - id: 59
+    nucc_code: "103TC0700X"
+    display_name: "Clinical Psychologist"
+  - id: 60
+    nucc_code: "1223G0001X"
+    display_name: "General Practice Dentistry (Clinic)"
+  - id: 61
+    nucc_code: "3336C0003X"
+    display_name: "Community/Retail Pharmacy"
+  - id: 62
+    nucc_code: "101YP2500X"
+    display_name: "Professional Counselor (LPC)"
+  - id: 63
+    nucc_code: "106H00000X"
+    display_name: "Marriage & Family Therapist (LMFT)"
+  - id: 64
+    nucc_code: "225X00000X"
+    display_name: "Occupational Therapy"
+  - id: 65
+    nucc_code: "235Z00000X"
+    display_name: "Speech-Language Pathology"
+  - id: 66
+    nucc_code: "207L00000X"
+    display_name: "Anesthesiology"
+  - id: 67
+    nucc_code: "367500000X"
+    display_name: "Certified Registered Nurse Anesthetist (CRNA)"
+  - id: 68
+    nucc_code: "208M00000X"
+    display_name: "Hospitalist"
+  - id: 69
+    nucc_code: "363LA2200X"
+    display_name: "Adult Health Nurse Practitioner"
+  - id: 70
+    nucc_code: "207RG0300X"
+    display_name: "Geriatric Medicine (Internal Medicine)"
 
 concepts:
   - label: "Primary Care"
@@ -189,6 +228,7 @@ concepts:
       - "general practitioner"
       - "gp"
       - "internist"
+      - "nurse practitioner"
       - "annual physical"
       - "checkup"
       - "regular doctor"
@@ -199,8 +239,11 @@ concepts:
       - "207R00000X"
       - "208D00000X"
       - "363LF0000X"
+      - "363L00000X"
+      - "363LA2200X"
       - "363A00000X"
       - "261QF0400X"
+      - "208M00000X"
 
   - label: "Eye Doctor (Optometry & Ophthalmology)"
     category: "Vision"
@@ -342,8 +385,11 @@ concepts:
     nucc_codes:
       - "2084P0800X"
       - "103T00000X"
+      - "103TC0700X"
       - "1041C0700X"
       - "101YM0800X"
+      - "101YP2500X"
+      - "106H00000X"
 
   - label: "Dentist & Oral Care"
     category: "Dental"
@@ -360,6 +406,7 @@ concepts:
       - "kids dentist"
     nucc_codes:
       - "122300000X"
+      - "1223G0001X"
       - "1223X0400X"
       - "1223S0112X"
       - "1223P0221X"
@@ -558,9 +605,31 @@ concepts:
       - "sciatica"
     nucc_codes:
       - "225100000X"
+      - "225X00000X"
       - "208100000X"
       - "111N00000X"
       - "208VP0014X"
+
+  - label: "Speech Therapy"
+    category: "Rehabilitation"
+    synonyms:
+      - "speech therapist"
+      - "speech pathology"
+      - "slp"
+      - "swallowing"
+      - "voice therapy"
+    nucc_codes:
+      - "235Z00000X"
+
+  - label: "Anesthesiology"
+    category: "Surgery"
+    synonyms:
+      - "anesthesiologist"
+      - "anesthesia"
+      - "crna"
+    nucc_codes:
+      - "207L00000X"
+      - "367500000X"
 
   - label: "Imaging & Labs"
     category: "Diagnostics"
@@ -589,6 +658,7 @@ concepts:
       - "medicare doctor"
     nucc_codes:
       - "207QG0300X"
+      - "207RG0300X"
       - "207R00000X"
       - "207Q00000X"
 
@@ -613,3 +683,4 @@ concepts:
       - "flu shot"
     nucc_codes:
       - "333600000X"
+      - "3336C0003X"

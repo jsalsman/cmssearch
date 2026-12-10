@@ -10,6 +10,146 @@ import {
 import { DEFAULT_STATE, readStateFromUrl, writeStateToUrl } from "./state/urlState";
 import type { AppFilterState, LocationPin, SearchMatch, ZctaEntry } from "./types";
 
+interface ComboboxController<T> {
+  render: (items: T[], format: (item: T) => { title: string; subtitle?: string }) => void;
+  renderEmpty: (message: string) => void;
+  close: () => void;
+  isOpen: () => boolean;
+}
+
+/**
+ * Accessible keyboard & pointer combobox controller:
+ * - ArrowDown / ArrowUp to highlight options (tracks aria-activedescendant)
+ * - Enter to select highlighted (or first) option
+ * - Escape to close
+ * - Click selects option; mousedown prevents premature blur
+ */
+function createCombobox<T>(
+  input: HTMLInputElement,
+  dropdown: HTMLElement,
+  idPrefix: string,
+  onSelect: (item: T) => void,
+): ComboboxController<T> {
+  let currentItems: T[] = [];
+  let activeIndex = -1;
+
+  function setActive(index: number): void {
+    const buttons = Array.from(dropdown.querySelectorAll<HTMLButtonElement>(".dropdown-item"));
+    if (buttons.length === 0) {
+      activeIndex = -1;
+      input.removeAttribute("aria-activedescendant");
+      return;
+    }
+    activeIndex = ((index % buttons.length) + buttons.length) % buttons.length;
+    buttons.forEach((btn, idx) => {
+      const isAct = idx === activeIndex;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", String(isAct));
+      if (isAct) {
+        input.setAttribute("aria-activedescendant", btn.id);
+        btn.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+
+  function close(): void {
+    dropdown.classList.add("hidden");
+    input.setAttribute("aria-expanded", "false");
+    input.removeAttribute("aria-activedescendant");
+    currentItems = [];
+    activeIndex = -1;
+  }
+
+  function renderEmpty(message: string): void {
+    currentItems = [];
+    activeIndex = -1;
+    input.removeAttribute("aria-activedescendant");
+    dropdown.innerHTML = `<div class="dropdown-empty">${escapeHtml(message)}</div>`;
+    dropdown.classList.remove("hidden");
+    input.setAttribute("aria-expanded", "true");
+  }
+
+  function render(items: T[], format: (item: T) => { title: string; subtitle?: string }): void {
+    currentItems = items;
+    activeIndex = -1;
+    input.removeAttribute("aria-activedescendant");
+    dropdown.innerHTML = "";
+    if (items.length === 0) {
+      close();
+      return;
+    }
+    items.forEach((item, idx) => {
+      const { title, subtitle } = format(item);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = `${idPrefix}-opt-${idx}`;
+      btn.className = "dropdown-item";
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", "false");
+      btn.innerHTML = subtitle
+        ? `<span class="dd-title">${escapeHtml(title)}</span><span class="dd-sub">${escapeHtml(subtitle)}</span>`
+        : `<span class="dd-title">${escapeHtml(title)}</span>`;
+      btn.addEventListener("mousedown", (e) => {
+        e.preventDefault(); // Keep focus from closing dropdown before click fires
+      });
+      btn.addEventListener("click", () => {
+        close();
+        onSelect(item);
+      });
+      dropdown.appendChild(btn);
+    });
+    dropdown.classList.remove("hidden");
+    input.setAttribute("aria-expanded", "true");
+  }
+
+  input.addEventListener("keydown", (e) => {
+    const open = !dropdown.classList.contains("hidden") && currentItems.length > 0;
+    if (e.key === "ArrowDown") {
+      if (!open) return;
+      e.preventDefault();
+      setActive(activeIndex + 1);
+    } else if (e.key === "ArrowUp") {
+      if (!open) return;
+      e.preventDefault();
+      setActive(activeIndex <= 0 ? currentItems.length - 1 : activeIndex - 1);
+    } else if (e.key === "Escape") {
+      if (!dropdown.classList.contains("hidden")) {
+        e.preventDefault();
+        close();
+      }
+    } else if (e.key === "Enter" && open) {
+      const targetIdx = activeIndex >= 0 ? activeIndex : 0;
+      const chosen = currentItems[targetIdx];
+      if (chosen !== undefined) {
+        e.preventDefault();
+        close();
+        onSelect(chosen);
+      }
+    }
+  });
+
+  input.addEventListener("blur", () => {
+    window.setTimeout(() => {
+      if (!dropdown.contains(document.activeElement)) {
+        close();
+      }
+    }, 150);
+  });
+
+  return {
+    render,
+    renderEmpty,
+    close,
+    isOpen: () => !dropdown.classList.contains("hidden"),
+  };
+}
+
+function approxMiles(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const dLat = (lat2 - lat1) * 69.172;
+  const dLon = (lon2 - lon1) * 69.172 * Math.cos(((lat1 + lat2) * Math.PI) / 360);
+  return Math.hypot(dLat, dLon);
+}
+
 async function bootstrap(): Promise<void> {
   const refData = new ReferenceDataStore();
   const state: AppFilterState = readStateFromUrl();
@@ -56,14 +196,14 @@ async function bootstrap(): Promise<void> {
   let nameDebounce: number | null = null;
   let latestPins: LocationPin[] = [];
 
-  // Load static reference bundles (zcta.json, specialties.json, plans.json) & active CMS release meta in parallel
+  // Load static reference bundles & active CMS release meta fault-tolerantly
   const [, metaResult] = await Promise.all([
     refData.loadAll(),
     fetchMeta().catch(() => null),
   ]);
 
   if (metaResult && metaResult.release_date && metaResult.release_date !== "unseeded") {
-    setApiReleaseVersion(metaResult.release_date);
+    setApiReleaseVersion(metaResult.release_date, metaResult.manifest_hash);
     metaReleaseEl.textContent = `CMS NPD Release: ${metaResult.release_date}`;
   } else {
     metaReleaseEl.textContent = "CMS NPD Release: local preview";
@@ -84,7 +224,7 @@ async function bootstrap(): Promise<void> {
     state.selectedLocationId = null;
     mapView.setSelectedId(null);
     highlightResultCard(null);
-    writeStateToUrl(state, currentBounds ?? undefined);
+    writeStateToUrl(state);
   });
 
   const mapView = new MapView(
@@ -94,11 +234,15 @@ async function bootstrap(): Promise<void> {
       onViewportMoved: () => {
         searchAreaBtn.classList.add("dirty");
       },
-      onViewportSettled: (bounds, center) => {
+      onViewportSettled: (bounds, center, options) => {
         currentBounds = bounds;
         state.lat = center.lat;
         state.lon = center.lon;
         state.zoom = center.zoom;
+        if (options?.skipRefresh) {
+          writeStateToUrl(state);
+          return;
+        }
         searchAreaBtn.classList.remove("dirty");
         void refreshBbox();
       },
@@ -112,7 +256,7 @@ async function bootstrap(): Promise<void> {
     state.selectedLocationId = locationId;
     mapView.setSelectedId(locationId);
     highlightResultCard(locationId);
-    writeStateToUrl(state, currentBounds ?? undefined);
+    writeStateToUrl(state);
     void drawer.open(locationId);
   }
 
@@ -168,6 +312,7 @@ async function bootstrap(): Promise<void> {
       const active = btn.dataset.providerType === state.providerType;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-checked", String(active));
+      btn.tabIndex = active ? 0 : -1;
     }
     acceptingCheckbox.checked = state.acceptingOnly;
 
@@ -185,9 +330,10 @@ async function bootstrap(): Promise<void> {
     if (bboxAbort) {
       bboxAbort.abort();
     }
-    bboxAbort = new AbortController();
+    const controller = new AbortController();
+    bboxAbort = controller;
 
-    writeStateToUrl(state, currentBounds);
+    writeStateToUrl(state);
     resultsSummaryEl.textContent = "Searching map area...";
 
     try {
@@ -202,14 +348,16 @@ async function bootstrap(): Promise<void> {
           originLon: state.originLon,
           radiusMiles: state.radiusMiles,
         },
-        bboxAbort.signal,
+        controller.signal,
       );
+      if (controller.signal.aborted || bboxAbort !== controller) return;
 
       latestPins = resp.pins;
       mapView.setPins(resp.pins);
       renderResultsList(resp.pins);
 
       if (resp.release_date && resp.release_date !== "unseeded") {
+        setApiReleaseVersion(resp.release_date, resp.manifest_hash);
         metaReleaseEl.textContent = `CMS NPD Release: ${resp.release_date}`;
       }
 
@@ -218,7 +366,13 @@ async function bootstrap(): Promise<void> {
       truncatedBannerEl.classList.toggle("hidden", !resp.truncated);
       truncatedCountEl.textContent = String(resp.limit);
     } catch (err) {
-      if ((err as Error).name === "AbortError") return;
+      if (
+        (err as Error).name === "AbortError" ||
+        controller.signal.aborted ||
+        bboxAbort !== controller
+      ) {
+        return;
+      }
       resultsSummaryEl.textContent = "Unable to load facilities in this area.";
     }
   }
@@ -241,6 +395,7 @@ async function bootstrap(): Promise<void> {
       li.className = `result-card${pin.id === state.selectedLocationId ? " selected" : ""}`;
       li.dataset.id = String(pin.id);
       li.tabIndex = 0;
+      li.setAttribute("role", "button");
 
       const addressLine = [pin.address, [pin.city, pin.state].filter(Boolean).join(", ")]
         .filter(Boolean)
@@ -272,7 +427,11 @@ async function bootstrap(): Promise<void> {
       `;
 
       const activate = () => {
-        mapView.flyToPoint(pin.lat, pin.lon, Math.max(mapView.getCenter().zoom, 13.5));
+        // Keep sidebar scroll & focus intact if the facility is already visible in the map viewport
+        const alreadyVisible = mapView.containsPoint(pin.lat, pin.lon);
+        mapView.flyToPoint(pin.lat, pin.lon, Math.max(mapView.getCenter().zoom, 13.5), {
+          skipRefresh: alreadyVisible,
+        });
         selectLocation(pin.id);
       };
       li.addEventListener("click", activate);
@@ -288,59 +447,36 @@ async function bootstrap(): Promise<void> {
   }
 
   // --- ZIP / City Autocomplete ---
-  function renderZipDropdown(entries: ZctaEntry[]): void {
-    zipDropdown.innerHTML = "";
-    if (entries.length === 0) {
-      zipDropdown.classList.add("hidden");
-      return;
-    }
-    for (const item of entries) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "dropdown-item";
-      btn.setAttribute("role", "option");
-      btn.innerHTML = `
-        <span class="dd-title">${escapeHtml(item.zip)} — ${escapeHtml(item.city)}, ${escapeHtml(item.state)}</span>
-      `;
-      btn.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        state.zip = item.zip;
-        state.originLat = item.lat;
-        state.originLon = item.lon;
-        zipDropdown.classList.add("hidden");
-        syncControlsFromState();
-        mapView.fitRadius(item.lat, item.lon, state.radiusMiles);
-      });
-      zipDropdown.appendChild(btn);
-    }
-    zipDropdown.classList.remove("hidden");
-  }
+  const zipCombo = createCombobox<ZctaEntry>(zipInput, zipDropdown, "zip", (item) => {
+    state.zip = item.zip;
+    state.originLat = item.lat;
+    state.originLon = item.lon;
+    syncControlsFromState();
+    mapView.fitRadius(item.lat, item.lon, state.radiusMiles);
+  });
 
   zipInput.addEventListener("input", () => {
-    zipClearBtn.classList.toggle("hidden", !zipInput.value);
-    renderZipDropdown(refData.searchZcta(zipInput.value));
-  });
-  zipInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      const hits = refData.searchZcta(zipInput.value, 1);
-      if (hits[0]) {
-        e.preventDefault();
-        state.zip = hits[0].zip;
-        state.originLat = hits[0].lat;
-        state.originLon = hits[0].lon;
-        zipDropdown.classList.add("hidden");
-        syncControlsFromState();
-        mapView.fitRadius(hits[0].lat, hits[0].lon, state.radiusMiles);
-      }
+    const val = zipInput.value.trim();
+    if (!val && state.zip) {
+      // Backspacing ZIP input to empty clears the active ZIP/radius origin instead of leaving it hidden
+      state.zip = "";
+      state.originLat = null;
+      state.originLon = null;
+      zipCombo.close();
+      syncControlsFromState();
+      void refreshBbox();
+      return;
     }
-  });
-  zipInput.addEventListener("blur", () => {
-    window.setTimeout(() => zipDropdown.classList.add("hidden"), 150);
+    zipClearBtn.classList.toggle("hidden", !val && !state.zip);
+    zipCombo.render(refData.searchZcta(val), (item) => ({
+      title: `${item.zip} — ${item.city}, ${item.state}`,
+    }));
   });
   zipClearBtn.addEventListener("click", () => {
     state.zip = "";
     state.originLat = null;
     state.originLon = null;
+    zipCombo.close();
     syncControlsFromState();
     void refreshBbox();
   });
@@ -355,185 +491,124 @@ async function bootstrap(): Promise<void> {
   });
 
   // --- Specialty Thesaurus Typeahead ---
-  function renderSpecDropdown(items: SpecialtySuggestion[]): void {
-    specDropdown.innerHTML = "";
-    if (items.length === 0) {
-      specDropdown.classList.add("hidden");
-      return;
-    }
-    for (const item of items) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "dropdown-item";
-      btn.setAttribute("role", "option");
-      btn.innerHTML = `
-        <span class="dd-title">${escapeHtml(item.label)}</span>
-        <span class="dd-sub">${escapeHtml(item.subtitle)}</span>
-      `;
-      btn.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        state.specialtyLabel = item.label;
-        state.specialtyIds = item.specialtyIds;
-        specDropdown.classList.add("hidden");
-        syncControlsFromState();
-        void refreshBbox();
-      });
-      specDropdown.appendChild(btn);
-    }
-    specDropdown.classList.remove("hidden");
-  }
+  const specCombo = createCombobox<SpecialtySuggestion>(specInput, specDropdown, "spec", (item) => {
+    state.specialtyLabel = item.label;
+    state.specialtyIds = item.specialtyIds;
+    syncControlsFromState();
+    void refreshBbox();
+  });
 
   specInput.addEventListener("focus", () => {
-    renderSpecDropdown(refData.searchSpecialties(specInput.value));
+    specCombo.render(refData.searchSpecialties(specInput.value), (item) => ({
+      title: item.label,
+      subtitle: item.subtitle,
+    }));
   });
   specInput.addEventListener("input", () => {
     specClearBtn.classList.toggle("hidden", !specInput.value && state.specialtyIds.length === 0);
-    renderSpecDropdown(refData.searchSpecialties(specInput.value));
-  });
-  specInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      const hits = refData.searchSpecialties(specInput.value, 1);
-      if (hits[0]) {
-        e.preventDefault();
-        state.specialtyLabel = hits[0].label;
-        state.specialtyIds = hits[0].specialtyIds;
-        specDropdown.classList.add("hidden");
-        syncControlsFromState();
-        void refreshBbox();
-      }
-    }
-  });
-  specInput.addEventListener("blur", () => {
-    window.setTimeout(() => specDropdown.classList.add("hidden"), 150);
+    specCombo.render(refData.searchSpecialties(specInput.value), (item) => ({
+      title: item.label,
+      subtitle: item.subtitle,
+    }));
   });
   specClearBtn.addEventListener("click", () => {
     state.specialtyLabel = "";
     state.specialtyIds = [];
+    specCombo.close();
     syncControlsFromState();
     void refreshBbox();
   });
 
   // --- Optional Insurance Plan / Network Typeahead ---
-  function renderPlanDropdown(items: PlanSuggestion[]): void {
-    planDropdown.innerHTML = "";
-    if (items.length === 0) {
-      planDropdown.classList.add("hidden");
-      return;
-    }
-    for (const item of items) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "dropdown-item";
-      btn.setAttribute("role", "option");
-      btn.innerHTML = `
-        <span class="dd-title">${escapeHtml(item.label)}</span>
-        <span class="dd-sub">${escapeHtml(item.subtitle)}</span>
-      `;
-      btn.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        state.planLabel = item.label;
-        state.networkIds = item.networkIds;
-        planDropdown.classList.add("hidden");
-        syncControlsFromState();
-        void refreshBbox();
-      });
-      planDropdown.appendChild(btn);
-    }
-    planDropdown.classList.remove("hidden");
-  }
+  const planCombo = createCombobox<PlanSuggestion>(planInput, planDropdown, "plan", (item) => {
+    state.planLabel = item.label;
+    state.networkIds = item.networkIds;
+    syncControlsFromState();
+    void refreshBbox();
+  });
 
   planInput.addEventListener("focus", () => {
-    renderPlanDropdown(refData.searchPlansAndNetworks(planInput.value));
+    planCombo.render(refData.searchPlansAndNetworks(planInput.value), (item) => ({
+      title: item.label,
+      subtitle: item.subtitle,
+    }));
   });
   planInput.addEventListener("input", () => {
     planClearBtn.classList.toggle("hidden", !planInput.value && state.networkIds.length === 0);
-    renderPlanDropdown(refData.searchPlansAndNetworks(planInput.value));
-  });
-  planInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      const hits = refData.searchPlansAndNetworks(planInput.value, 1);
-      if (hits[0]) {
-        e.preventDefault();
-        state.planLabel = hits[0].label;
-        state.networkIds = hits[0].networkIds;
-        planDropdown.classList.add("hidden");
-        syncControlsFromState();
-        void refreshBbox();
-      }
-    }
-  });
-  planInput.addEventListener("blur", () => {
-    window.setTimeout(() => planDropdown.classList.add("hidden"), 150);
+    planCombo.render(refData.searchPlansAndNetworks(planInput.value), (item) => ({
+      title: item.label,
+      subtitle: item.subtitle,
+    }));
   });
   planClearBtn.addEventListener("click", () => {
     state.planLabel = "";
     state.networkIds = [];
+    planCombo.close();
     syncControlsFromState();
     void refreshBbox();
   });
 
   // --- Provider / Hospital Name FTS5 Search ---
-  function renderNameMatches(matches: SearchMatch[]): void {
-    nameDropdown.innerHTML = "";
-    if (matches.length === 0) {
-      nameDropdown.innerHTML = '<div class="dropdown-empty">No matching doctors or hospitals found.</div>';
-      nameDropdown.classList.remove("hidden");
-      return;
+  const nameCombo = createCombobox<SearchMatch>(nameInput, nameDropdown, "name", (m) => {
+    nameInput.value = m.name;
+    // Clear conflicting ZIP/radius origin if the selected facility falls outside the active radius
+    if (
+      state.originLat !== null &&
+      state.originLon !== null &&
+      state.radiusMiles > 0 &&
+      approxMiles(state.originLat, state.originLon, m.lat, m.lon) > state.radiusMiles
+    ) {
+      state.zip = "";
+      state.originLat = null;
+      state.originLon = null;
+      syncControlsFromState();
     }
-    for (const m of matches) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "dropdown-item";
-      btn.setAttribute("role", "option");
-      const subParts = [
-        m.primary_specialty,
-        [m.city, m.state].filter(Boolean).join(", "),
-        m.matched_practitioners.length > 0
-          ? `Clinicians: ${m.matched_practitioners.join(", ")}`
-          : "",
-      ].filter(Boolean);
-      btn.innerHTML = `
-        <span class="dd-title">${escapeHtml(m.name)}</span>
-        <span class="dd-sub">${escapeHtml(subParts.join(" · "))}</span>
-      `;
-      btn.addEventListener("mousedown", (e) => {
-        e.preventDefault();
-        nameInput.value = m.name;
-        nameDropdown.classList.add("hidden");
-        mapView.flyToPoint(m.lat, m.lon, 14.5);
-        selectLocation(m.id);
-      });
-      nameDropdown.appendChild(btn);
-    }
-    nameDropdown.classList.remove("hidden");
-  }
+    mapView.flyToPoint(m.lat, m.lon, 14.5);
+    selectLocation(m.id);
+  });
 
   nameInput.addEventListener("input", () => {
     const q = nameInput.value.trim();
     if (nameDebounce !== null) window.clearTimeout(nameDebounce);
-    if (q.length < 2) {
-      nameDropdown.classList.add("hidden");
+    if (q.length < 3) {
+      if (nameAbort) {
+        nameAbort.abort();
+        nameAbort = null;
+      }
+      nameCombo.close();
       return;
     }
     nameDebounce = window.setTimeout(async () => {
       if (nameAbort) nameAbort.abort();
-      nameAbort = new AbortController();
+      const controller = new AbortController();
+      nameAbort = controller;
       try {
-        const res = await fetchNameSearch(q, nameAbort.signal);
-        renderNameMatches(res.results);
+        const res = await fetchNameSearch(q, controller.signal);
+        if (controller.signal.aborted || nameAbort !== controller) return;
+        if (res.results.length === 0) {
+          nameCombo.renderEmpty("No matching doctors or hospitals found.");
+          return;
+        }
+        nameCombo.render(res.results, (m) => {
+          const subParts = [
+            m.primary_specialty,
+            [m.city, m.state].filter(Boolean).join(", "),
+            m.matched_practitioners.length > 0
+              ? `Clinicians: ${m.matched_practitioners.join(", ")}`
+              : "",
+          ].filter(Boolean);
+          return { title: m.name, subtitle: subParts.join(" · ") };
+        });
       } catch (err) {
-        if ((err as Error).name !== "AbortError") {
-          nameDropdown.classList.add("hidden");
+        if ((err as Error).name !== "AbortError" && nameAbort === controller) {
+          nameCombo.close();
         }
       }
     }, 240);
   });
-  nameInput.addEventListener("blur", () => {
-    window.setTimeout(() => nameDropdown.classList.add("hidden"), 180);
-  });
 
-  // --- Provider Type & Accepting New Patients & Search Area & Reset ---
-  for (const btn of segButtons) {
+  // --- Provider Type Segmented Radiogroup (with roving tabindex + Arrow keys) ---
+  segButtons.forEach((btn, idx) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.providerType as AppFilterState["providerType"];
       if (next && next !== state.providerType) {
@@ -542,7 +617,15 @@ async function bootstrap(): Promise<void> {
         void refreshBbox();
       }
     });
-  }
+    btn.addEventListener("keydown", (e) => {
+      if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+      e.preventDefault();
+      const step = e.key === "ArrowRight" ? 1 : -1;
+      const nextBtn = segButtons[(idx + step + segButtons.length) % segButtons.length];
+      nextBtn.focus();
+      nextBtn.click();
+    });
+  });
 
   acceptingCheckbox.addEventListener("change", () => {
     state.acceptingOnly = acceptingCheckbox.checked;
@@ -591,14 +674,12 @@ async function bootstrap(): Promise<void> {
     toggleSidebarBtn.setAttribute("aria-expanded", String(!collapsed));
   });
 
-  // Initialize UI controls & deep-linked facility drawer
   syncControlsFromState();
   if (state.selectedLocationId !== null) {
     mapView.setSelectedId(state.selectedLocationId);
     void drawer.open(state.selectedLocationId);
   }
 
-  // Expose debug helper on window for inspection if needed
   (window as unknown as Record<string, unknown>).__cmssearch = {
     getPins: () => latestPins,
     getState: () => ({ ...state }),

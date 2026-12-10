@@ -270,6 +270,7 @@ def build_zcta(
     out_path: Path = DEFAULT_OUT,
     input_path: Path | None = None,
     download: bool = False,
+    strict: bool = False,
 ) -> dict[str, Any]:
     city_state_map = {z: (vals[2], vals[3]) for z, vals in BUILTIN_ZCTAS.items()}
     records: dict[str, list[Any]] = dict(BUILTIN_ZCTAS)
@@ -285,6 +286,8 @@ def build_zcta(
             records.update(loaded)
             source = "census_gazetteer"
         except Exception as exc:
+            if strict:
+                raise RuntimeError(f"Census ZCTA download failed in --strict mode: {exc}") from exc
             print(f"[warn] Census download unavailable ({exc}); using built-in ZCTA dataset.")
 
     sorted_records = dict(sorted(records.items()))
@@ -304,10 +307,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=None, help="Local Census ZCTA Gazetteer TSV/CSV/ZIP")
     parser.add_argument("--download", action="store_true", help="Download full national ZCTA Gazetteer from census.gov")
+    parser.add_argument("--strict", action="store_true", help="Fail instead of falling back to built-in ZCTAs if --download fails")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output JSON path")
     args = parser.parse_args()
 
-    result = build_zcta(out_path=args.out, input_path=args.input, download=args.download)
+    result = build_zcta(out_path=args.out, input_path=args.input, download=args.download, strict=args.strict)
     print(f"Built ZCTA centroids ({result['source']}): {result['count']} ZIP codes -> {result['out_path']}")
 
 

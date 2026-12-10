@@ -43,13 +43,14 @@ class IngestConfig:
     plans_web_out: Path = REPO_ROOT / "web" / "public" / "data" / "plans.json"
     web_dist_dir: Path = REPO_ROOT / "web" / "dist"
 
-    # DuckDB resource bounds (tuned for 8-16 GB Cloud Run Job)
-    duckdb_memory_limit: str = "8GB"
+    # DuckDB resource bounds (tuned for 16 GiB Cloud Run Job where /tmp is tmpfs)
+    duckdb_memory_limit: str = "6GB"
     duckdb_threads: int = 4
 
-    # Batching & geocoding
+    # Batching & geocoding (<= 3.5 req/s respects Cloudflare's 1,200 req / 5 min account cap)
     d1_batch_size: int = 200
-    d1_requests_per_second: float = 8.0
+    d1_max_statement_bytes: int = 45_000
+    d1_requests_per_second: float = 3.5
     census_geocoder_enabled: bool = True
     census_batch_size: int = 1000
 
@@ -81,10 +82,11 @@ class IngestConfig:
             work_dir=Path(
                 os.environ.get("INGEST_WORK_DIR", str(REPO_ROOT / "ingest" / ".sample_work"))
             ),
-            duckdb_memory_limit=os.environ.get("DUCKDB_MEMORY_LIMIT", "8GB").strip(),
+            duckdb_memory_limit=os.environ.get("DUCKDB_MEMORY_LIMIT", "6GB").strip(),
             duckdb_threads=int(os.environ.get("DUCKDB_THREADS", "4")),
             d1_batch_size=int(os.environ.get("D1_BATCH_SIZE", "200")),
-            d1_requests_per_second=float(os.environ.get("D1_REQUESTS_PER_SECOND", "8.0")),
+            d1_max_statement_bytes=int(os.environ.get("D1_MAX_STATEMENT_BYTES", "45000")),
+            d1_requests_per_second=float(os.environ.get("D1_REQUESTS_PER_SECOND", "3.5")),
             census_geocoder_enabled=os.environ.get("CENSUS_GEOCODER_ENABLED", "true").lower()
             not in ("0", "false", "no"),
             pages_branch=os.environ.get("CLOUDFLARE_PAGES_BRANCH", "main").strip(),

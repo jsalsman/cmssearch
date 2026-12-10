@@ -1,0 +1,19 @@
+# Google Cloud Build configuration to build ingest/Dockerfile from repository root.
+# Usage:
+#   gcloud builds submit --config=cloudbuild.yaml --substitutions=_IMAGE_URI="${IMAGE_URI}" .
+
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args:
+      - "build"
+      - "-f"
+      - "ingest/Dockerfile"
+      - "-t"
+      - "${_IMAGE_URI}"
+      - "."
+
+images:
+  - "${_IMAGE_URI}"
+
+substitutions:
+  _IMAGE_URI: "us-central1-docker.pkg.dev/${PROJECT_ID}/cmssearch/ingest:latest"

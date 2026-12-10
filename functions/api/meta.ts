@@ -11,11 +11,12 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
       manifest_hash: meta.manifest_hash,
       updated_at: meta.updated_at,
     },
-    meta.release_date,
+    meta,
     {
       sMaxAge: 300,
       maxAge: 60,
       etagSeed: "meta",
+      request: context.request,
     },
   );
 };

@@ -1,4 +1,4 @@
-import { getActiveReleaseMeta, jsonResponse } from "../_lib/cache";
+import { getActiveReleaseMeta, jsonResponse, withEdgeCache } from "../_lib/cache";
 import {
   haversineMiles,
   parseBoolFlag,
@@ -26,6 +26,8 @@ interface LocationRow {
 
 const DEFAULT_LIMIT = 400;
 const MAX_LIMIT = 1000;
+const MAX_RADIUS_MILES = 100;
+const MAX_UNBOUNDED_SORT_SPAN_DEG = 3.0;
 const MILES_PER_DEG_LAT = 69.172;
 
 export const onRequestGet: PagesFunction<Env> = async (context) => {
@@ -46,6 +48,8 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     south < -90 ||
     north > 90 ||
     west < -180 ||
+    west > 180 ||
+    east < -180 ||
     east > 180
   ) {
     return jsonResponse(
@@ -55,232 +59,269 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     );
   }
 
-  const specialtyIds = parsePositiveIntList(params.get("specialty_ids"), 30);
-  const networkIds = parsePositiveIntList(params.get("network_ids"), 30);
+  const meta = await getActiveReleaseMeta(context.env.DB);
 
-  const rawProviderType = (params.get("provider_type") ?? "all").trim().toLowerCase();
-  const providerType =
-    rawProviderType === "organization" || rawProviderType === "individual"
-      ? rawProviderType
-      : "all";
+  return withEdgeCache(context, meta, async () => {
+    const specialtyIds = parsePositiveIntList(params.get("specialty_ids"), 40);
+    const networkIds = parsePositiveIntList(params.get("network_ids"), 100);
 
-  const acceptingOnly = parseBoolFlag(params.get("accepting_new_patients"));
+    const rawProviderType = (params.get("provider_type") ?? "all").trim().toLowerCase();
+    const providerType =
+      rawProviderType === "organization" || rawProviderType === "individual"
+        ? rawProviderType
+        : "all";
 
-  const originLat = parseFiniteNumber(params.get("origin_lat"));
-  const originLon = parseFiniteNumber(params.get("origin_lon"));
-  const radiusMiles = parseFiniteNumber(params.get("radius_miles"));
-  const hasOrigin =
-    originLat !== null &&
-    originLon !== null &&
-    originLat >= -90 &&
-    originLat <= 90 &&
-    originLon >= -180 &&
-    originLon <= 180;
-  const hasRadius = hasOrigin && radiusMiles !== null && radiusMiles > 0;
+    const acceptingOnly = parseBoolFlag(params.get("accepting_new_patients"));
 
-  const requestedLimit = parseFiniteNumber(params.get("limit"));
-  const limit = Math.min(
-    MAX_LIMIT,
-    Math.max(1, Math.floor(requestedLimit ?? DEFAULT_LIMIT)),
-  );
+    const originLat = parseFiniteNumber(params.get("origin_lat"));
+    const originLon = parseFiniteNumber(params.get("origin_lon"));
+    const rawRadius = parseFiniteNumber(params.get("radius_miles"));
+    const radiusMiles =
+      rawRadius !== null && rawRadius > 0 ? Math.min(MAX_RADIUS_MILES, rawRadius) : null;
+    const hasOrigin =
+      originLat !== null &&
+      originLon !== null &&
+      originLat >= -90 &&
+      originLat <= 90 &&
+      originLon >= -180 &&
+      originLon <= 180;
+    const hasRadius = hasOrigin && radiusMiles !== null;
 
-  // Tighten R*Tree search bounds to the intersection of the viewport and the radius circle's bounding box
-  let querySouth = south;
-  let queryNorth = north;
-  let queryWest = west;
-  let queryEast = east;
-  const isAntimeridianWrap = west > east;
+    const requestedLimit = parseFiniteNumber(params.get("limit"));
+    const limit = Math.min(
+      MAX_LIMIT,
+      Math.max(1, Math.floor(requestedLimit ?? DEFAULT_LIMIT)),
+    );
 
-  if (hasRadius && originLat !== null && originLon !== null && radiusMiles !== null) {
-    // 2% padding guarantees no boundary point is excluded before exact Haversine check
-    const padRadius = radiusMiles * 1.02;
-    const latDelta = padRadius / 68.7;
-    const cosLat = Math.max(0.05, Math.cos((originLat * Math.PI) / 180));
-    const lonDelta = padRadius / (68.7 * cosLat);
+    const isAntimeridianWrap = west > east;
+    const latSpan = north - south;
+    const lonSpan = isAntimeridianWrap ? 360 - west + east : east - west;
+    // Prevent whole-country SQL filesorts when origin is passed without a radius
+    const useSqlDistanceSort =
+      hasOrigin &&
+      (hasRadius || (latSpan <= MAX_UNBOUNDED_SORT_SPAN_DEG && lonSpan <= MAX_UNBOUNDED_SORT_SPAN_DEG));
 
-    querySouth = Math.max(south, originLat - latDelta);
-    queryNorth = Math.min(north, originLat + latDelta);
+    // Tighten R*Tree search bounds to the intersection of viewport and radius circle
+    let querySouth = south;
+    let queryNorth = north;
+    let lonRanges: Array<[number, number]> = isAntimeridianWrap
+      ? [
+          [west, 180],
+          [-180, east],
+        ]
+      : [[west, east]];
 
-    if (!isAntimeridianWrap) {
-      queryWest = Math.max(west, originLon - lonDelta);
-      queryEast = Math.min(east, originLon + lonDelta);
+    if (hasRadius && originLat !== null && originLon !== null && radiusMiles !== null) {
+      const padRadius = radiusMiles * 1.02;
+      const latDelta = padRadius / 68.7;
+      const cosLat = Math.max(0.05, Math.cos((originLat * Math.PI) / 180));
+      const lonDelta = Math.min(180, padRadius / (68.7 * cosLat));
+
+      querySouth = Math.max(south, originLat - latDelta);
+      queryNorth = Math.min(north, originLat + latDelta);
+
+      const circleWest = originLon - lonDelta;
+      const circleEast = originLon + lonDelta;
+      const circleRanges: Array<[number, number]> = [];
+      if (circleWest < -180) {
+        circleRanges.push([circleWest + 360, 180], [-180, Math.min(180, circleEast)]);
+      } else if (circleEast > 180) {
+        circleRanges.push([Math.max(-180, circleWest), 180], [-180, circleEast - 360]);
+      } else {
+        circleRanges.push([circleWest, circleEast]);
+      }
+
+      const intersected: Array<[number, number]> = [];
+      for (const [w1, e1] of lonRanges) {
+        for (const [w2, e2] of circleRanges) {
+          const w = Math.max(w1, w2);
+          const e = Math.min(e1, e2);
+          if (w <= e) intersected.push([w, e]);
+        }
+      }
+      lonRanges = intersected;
+
+      if (querySouth > queryNorth || lonRanges.length === 0) {
+        const empty: BboxResponse = {
+          pins: [],
+          count: 0,
+          truncated: false,
+          limit,
+          release_date: meta.release_date,
+          manifest_hash: meta.manifest_hash,
+        };
+        return jsonResponse(empty, meta, {
+          sMaxAge: 86400,
+          maxAge: 300,
+          request: context.request,
+        });
+      }
     }
 
-    if (querySouth > queryNorth || (!isAntimeridianWrap && queryWest > queryEast)) {
-      const meta = await getActiveReleaseMeta(context.env.DB);
-      const empty: BboxResponse = {
-        pins: [],
-        count: 0,
-        truncated: false,
-        limit,
-        release_date: meta.release_date,
-      };
-      return jsonResponse(empty, meta.release_date, {
-        sMaxAge: 86400,
-        maxAge: 300,
-        etagSeed: "bbox-0",
-      });
-    }
-  }
+    const filterClauses: string[] = [];
+    const filterBindings: Array<string | number> = [];
 
-  const filterClauses: string[] = [];
-  const filterBindings: Array<string | number> = [];
-
-  // Covering index probes:
-  //   sqlite_autoindex_location_specialties_1 / idx_location_specialties_spec_loc
-  //   sqlite_autoindex_location_networks_1 / idx_location_networks_net_loc
-  if (specialtyIds.length > 0) {
-    const placeholders = specialtyIds.map(() => "?").join(", ");
-    filterClauses.push(
-      `EXISTS (SELECT 1 FROM location_specialties ls WHERE ls.specialty_id IN (${placeholders}) AND ls.location_id = l.id)`,
-    );
-    filterBindings.push(...specialtyIds);
-  }
-
-  if (networkIds.length > 0) {
-    const placeholders = networkIds.map(() => "?").join(", ");
-    filterClauses.push(
-      `EXISTS (SELECT 1 FROM location_networks ln WHERE ln.network_id IN (${placeholders}) AND ln.location_id = l.id)`,
-    );
-    filterBindings.push(...networkIds);
-  }
-
-  if (providerType !== "all") {
-    filterClauses.push("l.provider_type = ?");
-    filterBindings.push(providerType);
-  }
-
-  if (acceptingOnly) {
-    filterClauses.push("l.accepting_new_patients = 1");
-  }
-
-  // Apply squared equirectangular distance filter + ORDER BY BEFORE LIMIT when an origin is supplied
-  // so dense bounding-box corners can never crowd out nearby in-radius facilities.
-  let orderBySql = "";
-  const orderBindings: number[] = [];
-  if (hasOrigin && originLat !== null && originLon !== null) {
-    const lonMilesPerDeg =
-      MILES_PER_DEG_LAT * Math.max(0.05, Math.cos((originLat * Math.PI) / 180));
-    const distSqExpr =
-      `(((l.lat - ?) * ${MILES_PER_DEG_LAT}) * ((l.lat - ?) * ${MILES_PER_DEG_LAT}) ` +
-      `+ ((l.lon - ?) * ?) * ((l.lon - ?) * ?))`;
-
-    if (hasRadius && radiusMiles !== null) {
-      // Slightly generous (1.03x) squared-mile bound before exact Haversine check in TypeScript
-      const maxDistSq = (radiusMiles * 1.03) * (radiusMiles * 1.03);
-      filterClauses.push(`${distSqExpr} <= ?`);
-      filterBindings.push(
-        originLat,
-        originLat,
-        originLon,
-        lonMilesPerDeg,
-        originLon,
-        lonMilesPerDeg,
-        maxDistSq,
+    if (specialtyIds.length > 0) {
+      filterClauses.push(
+        "EXISTS (SELECT 1 FROM location_specialties ls WHERE ls.location_id = l.id AND ls.specialty_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)))",
       );
+      filterBindings.push(JSON.stringify(specialtyIds));
     }
 
-    orderBySql = `ORDER BY ${distSqExpr} ASC`;
-    orderBindings.push(
-      originLat,
-      originLat,
-      originLon,
-      lonMilesPerDeg,
-      originLon,
-      lonMilesPerDeg,
-    );
-  }
+    if (networkIds.length > 0) {
+      filterClauses.push(
+        "EXISTS (SELECT 1 FROM location_networks ln WHERE ln.location_id = l.id AND ln.network_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)))",
+      );
+      filterBindings.push(JSON.stringify(networkIds));
+    }
 
-  const extraSql = filterClauses.length > 0 ? ` AND ${filterClauses.join(" AND ")}` : "";
-  // Fetch a small buffer (+20) when radius is active to absorb rare 1-3% equirectangular edge points
-  const sqlLimit = hasRadius ? limit + 20 : limit;
-  const bindings: Array<string | number> = [
-    querySouth,
-    queryNorth,
-    queryWest,
-    queryEast,
-    ...filterBindings,
-    ...orderBindings,
-    sqlLimit + 1,
-  ];
+    if (providerType !== "all") {
+      filterClauses.push("l.provider_type = ?");
+      filterBindings.push(providerType);
+    }
 
-  const lonCondition = isAntimeridianWrap
-    ? "(rt.min_lon >= ? OR rt.max_lon <= ?)"
-    : "rt.min_lon >= ? AND rt.max_lon <= ?";
+    if (acceptingOnly) {
+      filterClauses.push("l.accepting_new_patients = 1");
+    }
 
-  const sql = `
-    SELECT
-      l.id, l.name, l.address, l.city, l.state, l.zip, l.phone,
-      l.lat, l.lon, l.org_id, l.provider_type, l.accepting_new_patients,
-      l.practitioner_count, l.primary_specialty
-    FROM locations_rtree rt
-    JOIN locations l ON l.id = rt.id
-    WHERE rt.min_lat >= ? AND rt.max_lat <= ?
-      AND ${lonCondition}
-      ${extraSql}
-    ${orderBySql}
-    LIMIT ?
-  `;
+    // Distance expression wraps longitude across the ±180° antimeridian safely
+    let distSelectSql = "";
+    let orderBySql = "";
+    const distBindings: number[] = [];
+    if (useSqlDistanceSort && originLat !== null && originLon !== null) {
+      const lonMilesPerDeg =
+        MILES_PER_DEG_LAT * Math.max(0.05, Math.cos((originLat * Math.PI) / 180));
+      const dLonExpr = "MIN(ABS(l.lon - ?), 360.0 - ABS(l.lon - ?))";
+      const distSqExpr =
+        `(((l.lat - ?) * ${MILES_PER_DEG_LAT}) * ((l.lat - ?) * ${MILES_PER_DEG_LAT}) ` +
+        `+ (${dLonExpr} * ?) * (${dLonExpr} * ?))`;
 
-  const [meta, queryResult] = await Promise.all([
-    getActiveReleaseMeta(context.env.DB),
-    context.env.DB.prepare(sql).bind(...bindings).all<LocationRow>(),
-  ]);
+      if (hasRadius && radiusMiles !== null) {
+        const maxDistSq = (radiusMiles * 1.03) * (radiusMiles * 1.03);
+        filterClauses.push(`${distSqExpr} <= ?`);
+        filterBindings.push(
+          originLat,
+          originLat,
+          originLon,
+          originLon,
+          lonMilesPerDeg,
+          originLon,
+          originLon,
+          lonMilesPerDeg,
+          maxDistSq,
+        );
+      }
 
-  const rawRows = queryResult.results ?? [];
-  let truncated = rawRows.length > sqlLimit;
-  const workingRows = truncated ? rawRows.slice(0, sqlLimit) : rawRows;
+      distSelectSql = `, ${distSqExpr} AS _dist_sq`;
+      distBindings.push(
+        originLat,
+        originLat,
+        originLon,
+        originLon,
+        lonMilesPerDeg,
+        originLon,
+        originLon,
+        lonMilesPerDeg,
+      );
+      orderBySql = "ORDER BY _dist_sq ASC";
+    }
 
-  let pins: LocationPin[] = workingRows.map((row) => ({
-    id: row.id,
-    name: row.name,
-    address: row.address,
-    city: row.city,
-    state: row.state,
-    zip: row.zip,
-    phone: row.phone,
-    lat: row.lat,
-    lon: row.lon,
-    org_id: row.org_id,
-    provider_type: row.provider_type === "individual" ? "individual" : "organization",
-    accepting_new_patients: row.accepting_new_patients === 1,
-    practitioner_count: row.practitioner_count,
-    primary_specialty: row.primary_specialty,
-  }));
+    const extraSql = filterClauses.length > 0 ? ` AND ${filterClauses.join(" AND ")}` : "";
+    const sqlLimit = hasRadius ? limit + 25 : limit;
 
-  if (hasOrigin && originLat !== null && originLon !== null) {
-    pins = pins
-      .map((pin) => ({
-        ...pin,
-        distance_miles: Math.round(haversineMiles(originLat, originLon, pin.lat, pin.lon) * 10) / 10,
-      }))
-      .filter((pin) =>
+    // Use R*Tree overlap predicates (rt.max_lat >= south AND rt.min_lat <= north) to account for float32 rounding,
+    // and split antimeridian-crossing ranges into UNION ALL branches so both keep full R*Tree longitude indexing.
+    const branchSelect = (includeDist: boolean): string => `
+      SELECT
+        l.id, l.name, l.address, l.city, l.state, l.zip, l.phone,
+        l.lat, l.lon, l.org_id, l.provider_type, l.accepting_new_patients,
+        l.practitioner_count, l.primary_specialty${includeDist ? distSelectSql : ""}
+      FROM locations_rtree rt
+      JOIN locations l ON l.id = rt.id
+      WHERE rt.max_lat >= ? AND rt.min_lat <= ?
+        AND rt.max_lon >= ? AND rt.min_lon <= ?
+        ${extraSql}
+    `;
+
+    let sql: string;
+    const bindings: Array<string | number> = [];
+    if (lonRanges.length === 1) {
+      const [w, e] = lonRanges[0];
+      sql = `${branchSelect(useSqlDistanceSort)} ${orderBySql} LIMIT ?`;
+      bindings.push(...distBindings, querySouth, queryNorth, w, e, ...filterBindings, sqlLimit + 1);
+    } else {
+      const branches = lonRanges.map(() => branchSelect(useSqlDistanceSort));
+      for (const [w, e] of lonRanges) {
+        bindings.push(...distBindings, querySouth, queryNorth, w, e, ...filterBindings);
+      }
+      sql = `SELECT * FROM (${branches.join(" UNION ALL ")}) ${orderBySql} LIMIT ?`;
+      bindings.push(sqlLimit + 1);
+    }
+
+    const queryResult = await context.env.DB.prepare(sql).bind(...bindings).all<LocationRow>();
+    const rawRows = queryResult.results ?? [];
+    const hitSqlLimit = rawRows.length > sqlLimit;
+    const workingRows = hitSqlLimit ? rawRows.slice(0, sqlLimit) : rawRows;
+
+    let pins: LocationPin[] = workingRows.map((row) => ({
+      id: row.id,
+      name: row.name,
+      address: row.address,
+      city: row.city,
+      state: row.state,
+      zip: row.zip,
+      phone: row.phone,
+      lat: row.lat,
+      lon: row.lon,
+      org_id: row.org_id,
+      provider_type: row.provider_type === "individual" ? "individual" : "organization",
+      accepting_new_patients: row.accepting_new_patients === 1,
+      practitioner_count: row.practitioner_count,
+      primary_specialty: row.primary_specialty,
+    }));
+
+    let truncated = hitSqlLimit;
+
+    if (hasOrigin && originLat !== null && originLon !== null) {
+      const measured = pins.map((pin) => ({
+        pin,
+        exactMiles: haversineMiles(originLat, originLon, pin.lat, pin.lon),
+      }));
+
+      // Filter on EXACT unrounded distance before rounding for display
+      const filtered =
         hasRadius && radiusMiles !== null
-          ? (pin.distance_miles ?? Infinity) <= radiusMiles
-          : true,
-      )
-      .sort((a, b) => (a.distance_miles ?? Infinity) - (b.distance_miles ?? Infinity));
+          ? measured.filter((m) => m.exactMiles <= radiusMiles)
+          : measured;
 
-    if (pins.length > limit) {
+      filtered.sort((a, b) => a.exactMiles - b.exactMiles);
+
+      // Keep truncated conservative whenever SQL hit its cap (approximate equirectangular
+      // ordering cannot prove omitted rows lie outside exact Haversine radius), and exact otherwise.
+      truncated = hitSqlLimit || filtered.length > limit;
+
+      pins = filtered.slice(0, limit).map(({ pin, exactMiles }) => ({
+        ...pin,
+        distance_miles: Math.round(exactMiles * 10) / 10,
+      }));
+    } else if (pins.length > limit) {
       truncated = true;
       pins = pins.slice(0, limit);
     }
-  } else if (pins.length > limit) {
-    truncated = true;
-    pins = pins.slice(0, limit);
-  }
 
-  const response: BboxResponse = {
-    pins,
-    count: pins.length,
-    truncated,
-    limit,
-    release_date: meta.release_date,
-  };
+    const response: BboxResponse = {
+      pins,
+      count: pins.length,
+      truncated,
+      limit,
+      release_date: meta.release_date,
+      manifest_hash: meta.manifest_hash,
+    };
 
-  return jsonResponse(response, meta.release_date, {
-    sMaxAge: 86400,
-    maxAge: 300,
-    etagSeed: `bbox-${pins.length}`,
+    return jsonResponse(response, meta, {
+      sMaxAge: 86400,
+      maxAge: 300,
+      request: context.request,
+    });
   });
 };

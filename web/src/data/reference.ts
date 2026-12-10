@@ -18,6 +18,20 @@ export interface PlanSuggestion {
   kind: "plan" | "network";
 }
 
+async function fetchJsonSafe<T>(url: string, fallback: T): Promise<T> {
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) return fallback;
+    const ct = resp.headers.get("content-type") ?? "";
+    if (ct && !ct.includes("json") && !ct.includes("text/plain")) {
+      return fallback;
+    }
+    return (await resp.json()) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 export class ReferenceDataStore {
   public zctaByZip = new Map<string, ZctaEntry>();
   public zctaList: ZctaEntry[] = [];
@@ -26,33 +40,47 @@ export class ReferenceDataStore {
 
   async loadAll(): Promise<void> {
     const [zctaRaw, specRaw, plansRaw] = await Promise.all([
-      fetch("/data/zcta.json").then((r) => (r.ok ? r.json() : {})),
-      fetch("/data/specialties.json").then((r) =>
-        r.ok ? r.json() : { version: 1, specialties: [], concepts: [] },
-      ),
-      fetch("/data/plans.json").then((r) =>
-        r.ok ? r.json() : { version: 1, release_date: "", plans: [], networks: [] },
-      ),
+      fetchJsonSafe<Record<string, [number, number, string, string]>>("/data/zcta.json", {}),
+      fetchJsonSafe<SpecialtyBundle>("/data/specialties.json", {
+        version: 1,
+        specialties: [],
+        concepts: [],
+      }),
+      fetchJsonSafe<PlansBundle>("/data/plans.json", {
+        version: 1,
+        release_date: "",
+        plans: [],
+        networks: [],
+      }),
     ]);
 
     const entries: ZctaEntry[] = [];
-    for (const [zip, vals] of Object.entries(
-      zctaRaw as Record<string, [number, number, string, string]>,
-    )) {
-      if (!Array.isArray(vals) || vals.length < 2) continue;
-      const entry: ZctaEntry = {
-        zip,
-        lat: Number(vals[0]),
-        lon: Number(vals[1]),
-        city: String(vals[2] ?? ""),
-        state: String(vals[3] ?? ""),
-      };
-      this.zctaByZip.set(zip, entry);
-      entries.push(entry);
+    if (zctaRaw && typeof zctaRaw === "object") {
+      for (const [zip, vals] of Object.entries(zctaRaw)) {
+        if (!Array.isArray(vals) || vals.length < 2) continue;
+        const lat = Number(vals[0]);
+        const lon = Number(vals[1]);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+        const entry: ZctaEntry = {
+          zip,
+          lat,
+          lon,
+          city: String(vals[2] ?? ""),
+          state: String(vals[3] ?? ""),
+        };
+        this.zctaByZip.set(zip, entry);
+        entries.push(entry);
+      }
     }
     this.zctaList = entries;
-    this.specialties = specRaw as SpecialtyBundle;
-    this.plans = plansRaw as PlansBundle;
+    this.specialties =
+      specRaw && Array.isArray(specRaw.specialties) && Array.isArray(specRaw.concepts)
+        ? specRaw
+        : { version: 1, specialties: [], concepts: [] };
+    this.plans =
+      plansRaw && Array.isArray(plansRaw.plans) && Array.isArray(plansRaw.networks)
+        ? plansRaw
+        : { version: 1, release_date: "", plans: [], networks: [] };
   }
 
   searchZcta(query: string, limit = 8): ZctaEntry[] {
@@ -90,7 +118,6 @@ export class ReferenceDataStore {
     const specNameById = new Map(this.specialties.specialties.map((s) => [s.id, s.name]));
 
     if (!q) {
-      // Show top popular patient-friendly concepts when input is focused empty
       return this.specialties.concepts.slice(0, 7).map((c) => ({
         label: c.label,
         subtitle: c.specialty_ids
@@ -108,6 +135,7 @@ export class ReferenceDataStore {
     for (const concept of this.specialties.concepts) {
       const labelLower = concept.label.toLowerCase();
       let score = 0;
+      let bestSynScore = 0;
       let matchedSynonym = "";
 
       if (labelLower === q) score = 120;
@@ -115,15 +143,17 @@ export class ReferenceDataStore {
       else if (labelLower.includes(q)) score = 75;
 
       for (const syn of concept.synonyms) {
-        if (syn === q) {
-          score = Math.max(score, 115);
+        let synScore = 0;
+        if (syn === q) synScore = 115;
+        else if (syn.startsWith(q)) synScore = 90;
+        else if (syn.includes(q)) synScore = 68;
+
+        if (synScore > bestSynScore) {
+          bestSynScore = synScore;
           matchedSynonym = syn;
-        } else if (syn.startsWith(q)) {
-          score = Math.max(score, 90);
-          if (!matchedSynonym) matchedSynonym = syn;
-        } else if (syn.includes(q)) {
-          score = Math.max(score, 68);
-          if (!matchedSynonym) matchedSynonym = syn;
+        }
+        if (synScore > score) {
+          score = synScore;
         }
       }
 

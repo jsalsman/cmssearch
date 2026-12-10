@@ -10,6 +10,7 @@ export class FacilityDrawer {
   private closeBtn: HTMLButtonElement;
   private abortController: AbortController | null = null;
   private currentDetail: LocationDetailResponse | null = null;
+  private previousFocusEl: HTMLElement | null = null;
   private onCloseCb: () => void;
 
   constructor(onClose: () => void) {
@@ -33,7 +34,13 @@ export class FacilityDrawer {
     if (this.abortController) {
       this.abortController.abort();
     }
-    this.abortController = new AbortController();
+    const controller = new AbortController();
+    this.abortController = controller;
+
+    if (this.drawerEl.classList.contains("hidden")) {
+      this.previousFocusEl =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
 
     this.drawerEl.classList.remove("hidden");
     this.drawerEl.setAttribute("aria-hidden", "false");
@@ -42,13 +49,21 @@ export class FacilityDrawer {
     this.badgeEl.textContent = "";
     this.badgeEl.className = "badge";
     this.bodyEl.innerHTML = '<div class="drawer-loading">Fetching CMS directory details...</div>';
+    this.closeBtn.focus();
 
     try {
-      const detail = await fetchLocationDetail(locationId, this.abortController.signal);
+      const detail = await fetchLocationDetail(locationId, controller.signal);
+      if (controller.signal.aborted || this.abortController !== controller) return;
       this.currentDetail = detail;
       this.render(detail);
     } catch (err) {
-      if ((err as Error).name === "AbortError") return;
+      if (
+        (err as Error).name === "AbortError" ||
+        controller.signal.aborted ||
+        this.abortController !== controller
+      ) {
+        return;
+      }
       this.titleEl.textContent = "Facility unavailable";
       this.bodyEl.innerHTML = `<p class="drawer-error">Could not load facility details. Please try again.</p>`;
     }
@@ -62,11 +77,16 @@ export class FacilityDrawer {
     this.currentDetail = null;
     this.drawerEl.classList.add("hidden");
     this.drawerEl.setAttribute("aria-hidden", "true");
+    if (this.previousFocusEl && document.contains(this.previousFocusEl)) {
+      this.previousFocusEl.focus();
+    }
+    this.previousFocusEl = null;
     this.onCloseCb();
   }
 
   private render(detail: LocationDetailResponse): void {
-    const { location, organization, specialties, networks, practitioners } = detail;
+    const { location, organization, specialties, networks, practitioners, practitioners_truncated } =
+      detail;
 
     this.titleEl.textContent = location.name;
     this.orgEl.textContent =
@@ -91,6 +111,11 @@ export class FacilityDrawer {
       .join(", ");
 
     const mapsHref = `https://www.openstreetmap.org/?mlat=${location.lat}&mlon=${location.lon}#map=16/${location.lat}/${location.lon}`;
+    const phoneDigits = location.phone ? location.phone.replace(/[^\d+]/g, "") : "";
+    const phoneHtml =
+      location.phone && /\d/.test(phoneDigits)
+        ? `<a href="tel:${escapeHtml(phoneDigits)}">${escapeHtml(location.phone)}</a>`
+        : escapeHtml(location.phone || "Not listed");
 
     infoCard.innerHTML = `
       <div class="info-row">
@@ -101,11 +126,7 @@ export class FacilityDrawer {
       </div>
       <div class="info-row">
         <span class="info-label">Phone</span>
-        <span class="info-value">${
-          location.phone
-            ? `<a href="tel:${escapeHtml(location.phone.replace(/[^\d+]/g, ""))}">${escapeHtml(location.phone)}</a>`
-            : "Not listed"
-        }</span>
+        <span class="info-value">${phoneHtml}</span>
       </div>
       <div class="info-row">
         <span class="info-label">New Patients</span>
@@ -156,11 +177,15 @@ export class FacilityDrawer {
       for (const net of networks) {
         const li = document.createElement("li");
         li.className = "network-item";
+        const extraPlans =
+          net.total_plan_count && net.total_plan_count > net.plans.length
+            ? `<span class="plan-pill">+${net.total_plan_count - net.plans.length} more</span>`
+            : "";
         const plansHtml =
           net.plans.length > 0
             ? `<div class="network-plans">${net.plans
                 .map((p) => `<span class="plan-pill">${escapeHtml(p.name)}</span>`)
-                .join("")}</div>`
+                .join("")}${extraPlans}</div>`
             : "";
         li.innerHTML = `
           <div class="network-title">${escapeHtml(net.name)}</div>
@@ -176,9 +201,13 @@ export class FacilityDrawer {
     // 4. Filterable Practitioners Roster
     const pracSec = document.createElement("div");
     pracSec.className = "drawer-section";
+    const totalCount = Math.max(location.practitioner_count, practitioners.length);
+    const headingLabel = practitioners_truncated
+      ? `Practitioners at this Location (showing ${practitioners.length} of ${totalCount})`
+      : `Practitioners at this Location (${practitioners.length})`;
     pracSec.innerHTML = `
       <div class="roster-header">
-        <h3>Practitioners at this Location (${practitioners.length})</h3>
+        <h3>${escapeHtml(headingLabel)}</h3>
       </div>
     `;
 
@@ -191,7 +220,7 @@ export class FacilityDrawer {
       const controls = document.createElement("div");
       controls.className = "roster-controls";
       controls.innerHTML = `
-        <input id="drawer-prac-filter" type="search" placeholder="Filter by clinician name, specialty, or language..." />
+        <input id="drawer-prac-filter" type="search" aria-label="Filter practitioners at this location" placeholder="Filter by clinician name, specialty, or language..." />
         <label class="roster-accept-toggle">
           <input id="drawer-prac-accepting" type="checkbox" />
           <span>Accepting only</span>

@@ -5,10 +5,15 @@ import type {
   SearchResponse,
 } from "./types";
 
-let activeReleaseDate = "";
+let activeApiVersion = "";
 
-export function setApiReleaseVersion(releaseDate: string): void {
-  activeReleaseDate = releaseDate;
+export function setApiReleaseVersion(releaseDate: string, manifestHash = ""): void {
+  if (!releaseDate || releaseDate === "unseeded") return;
+  if (manifestHash) {
+    activeApiVersion = `${releaseDate}-${manifestHash.slice(0, 12)}`;
+  } else if (!activeApiVersion.startsWith(`${releaseDate}-`)) {
+    activeApiVersion = releaseDate;
+  }
 }
 
 export async function fetchMeta(): Promise<MetaResponse> {
@@ -18,7 +23,7 @@ export async function fetchMeta(): Promise<MetaResponse> {
   }
   const data = (await resp.json()) as MetaResponse;
   if (data.release_date && data.release_date !== "unseeded") {
-    activeReleaseDate = data.release_date;
+    setApiReleaseVersion(data.release_date, data.manifest_hash);
   }
   return data;
 }
@@ -43,7 +48,7 @@ export async function fetchBbox(
   signal?: AbortSignal,
 ): Promise<BboxResponse> {
   const qs = new URLSearchParams();
-  // Round bounds to 4 decimals (~11m) to maximize Cloudflare edge cache hit rate
+  // Round bounds to 4 decimals (~11m) to maximize edge cache hit rate
   qs.set("north", params.north.toFixed(4));
   qs.set("south", params.south.toFixed(4));
   qs.set("east", params.east.toFixed(4));
@@ -67,17 +72,26 @@ export async function fetchBbox(
     params.originLon !== null &&
     params.originLon !== undefined
   ) {
-    qs.set("origin_lat", params.originLat.toFixed(4));
-    qs.set("origin_lon", params.originLon.toFixed(4));
-    if (params.radiusMiles && params.radiusMiles > 0) {
-      qs.set("radius_miles", String(params.radiusMiles));
+    const latSpan = params.north - params.south;
+    const lonSpan =
+      params.west > params.east
+        ? 360 - params.west + params.east
+        : params.east - params.west;
+    const hasRadius = Boolean(params.radiusMiles && params.radiusMiles > 0);
+    // Only request origin distance sorting on wide viewports when bounded by radiusMiles
+    if (hasRadius || (latSpan <= 3.0 && lonSpan <= 3.0)) {
+      qs.set("origin_lat", params.originLat.toFixed(4));
+      qs.set("origin_lon", params.originLon.toFixed(4));
+      if (hasRadius) {
+        qs.set("radius_miles", String(params.radiusMiles));
+      }
     }
   }
   if (params.limit) {
     qs.set("limit", String(params.limit));
   }
-  if (activeReleaseDate) {
-    qs.set("v", activeReleaseDate);
+  if (activeApiVersion) {
+    qs.set("v", activeApiVersion);
   }
 
   const resp = await fetch(`/api/bbox?${qs.toString()}`, { signal });
@@ -91,7 +105,7 @@ export async function fetchLocationDetail(
   locationId: number,
   signal?: AbortSignal,
 ): Promise<LocationDetailResponse> {
-  const qs = activeReleaseDate ? `?v=${encodeURIComponent(activeReleaseDate)}` : "";
+  const qs = activeApiVersion ? `?v=${encodeURIComponent(activeApiVersion)}` : "";
   const resp = await fetch(`/api/location/${locationId}${qs}`, { signal });
   if (!resp.ok) {
     throw new Error(`Facility lookup failed (${resp.status})`);
@@ -104,8 +118,8 @@ export async function fetchNameSearch(
   signal?: AbortSignal,
 ): Promise<SearchResponse> {
   const qs = new URLSearchParams({ q: query, limit: "15" });
-  if (activeReleaseDate) {
-    qs.set("v", activeReleaseDate);
+  if (activeApiVersion) {
+    qs.set("v", activeApiVersion);
   }
   const resp = await fetch(`/api/search?${qs.toString()}`, { signal });
   if (!resp.ok) {
