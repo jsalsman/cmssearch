@@ -12,7 +12,11 @@ export interface MapBounds {
 }
 
 export interface MapViewCallbacks {
-  onViewportSettled: (bounds: MapBounds, center: { lat: number; lon: number; zoom: number }) => void;
+  onViewportSettled: (
+    bounds: MapBounds,
+    center: { lat: number; lon: number; zoom: number },
+    options?: { skipRefresh?: boolean },
+  ) => void;
   onViewportMoved: () => void;
   onPinSelect: (locationId: number) => void;
 }
@@ -101,14 +105,17 @@ export class MapView {
 
     this.map.on("moveend", (ev) => {
       const data = ev as { programmatic?: boolean; skipRefresh?: boolean };
-      if (data.skipRefresh) {
-        return;
-      }
       if (this.debounceTimer !== null) {
         window.clearTimeout(this.debounceTimer);
+        this.debounceTimer = null;
+      }
+      if (data.skipRefresh) {
+        this.emitSettled({ skipRefresh: true });
+        return;
       }
       const delay = data.programmatic ? 40 : 380;
       this.debounceTimer = window.setTimeout(() => {
+        this.debounceTimer = null;
         this.emitSettled();
       }, delay);
     });
@@ -384,8 +391,8 @@ export class MapView {
     return wLon >= b.west || wLon <= b.east;
   }
 
-  private emitSettled(): void {
-    this.callbacks.onViewportSettled(this.getBounds(), this.getCenter());
+  private emitSettled(options?: { skipRefresh?: boolean }): void {
+    this.callbacks.onViewportSettled(this.getBounds(), this.getCenter(), options);
   }
 
   public setPins(pins: LocationPin[]): void {

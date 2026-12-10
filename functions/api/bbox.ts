@@ -161,19 +161,17 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
     const filterBindings: Array<string | number> = [];
 
     if (specialtyIds.length > 0) {
-      const placeholders = specialtyIds.map(() => "?").join(", ");
       filterClauses.push(
-        `EXISTS (SELECT 1 FROM location_specialties ls WHERE ls.specialty_id IN (${placeholders}) AND ls.location_id = l.id)`,
+        "EXISTS (SELECT 1 FROM location_specialties ls WHERE ls.location_id = l.id AND ls.specialty_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)))",
       );
-      filterBindings.push(...specialtyIds);
+      filterBindings.push(JSON.stringify(specialtyIds));
     }
 
     if (networkIds.length > 0) {
-      const placeholders = networkIds.map(() => "?").join(", ");
       filterClauses.push(
-        `EXISTS (SELECT 1 FROM location_networks ln WHERE ln.network_id IN (${placeholders}) AND ln.location_id = l.id)`,
+        "EXISTS (SELECT 1 FROM location_networks ln WHERE ln.location_id = l.id AND ln.network_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)))",
       );
-      filterBindings.push(...networkIds);
+      filterBindings.push(JSON.stringify(networkIds));
     }
 
     if (providerType !== "all") {

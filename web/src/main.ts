@@ -234,11 +234,15 @@ async function bootstrap(): Promise<void> {
       onViewportMoved: () => {
         searchAreaBtn.classList.add("dirty");
       },
-      onViewportSettled: (bounds, center) => {
+      onViewportSettled: (bounds, center, options) => {
         currentBounds = bounds;
         state.lat = center.lat;
         state.lon = center.lon;
         state.zoom = center.zoom;
+        if (options?.skipRefresh) {
+          writeStateToUrl(state);
+          return;
+        }
         searchAreaBtn.classList.remove("dirty");
         void refreshBbox();
       },
