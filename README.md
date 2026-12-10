@@ -123,7 +123,7 @@ gcloud run jobs deploy cmssearch-npd-ingest \
   --image="$IMAGE_URI" \
   --cpu=4 \
   --memory=16Gi \
-  --task-timeout=43200s \
+  --task-timeout=86400s \
   --max-retries=1 \
   --set-secrets="CLOUDFLARE_API_TOKEN=cf-api-token:latest,CLOUDFLARE_ACCOUNT_ID=cf-account-id:latest"
 
@@ -144,13 +144,15 @@ gcloud run jobs execute cmssearch-npd-ingest \
 > ```
 > Then execute normally (without `--args`) to ingest the full live CMS NPD release!
 
+For the long first full run, `scripts/run_full_ingest.sh` starts step 6 under `nohup` (gcloud output goes to `logs/ingest-<timestamp>.log`), and `python3 scripts/ingest_progress.py [--save logs/container.log]` polls the execution's Cloud Logging entries every 20 seconds, printing new log lines, the current phase, and a phase-based ETA.
+
 ### Option B: Deploy via Google Cloud Console UI
 
 1. Build & push the image once using step 3 above (`cloudbuild.yaml`), or connect this GitHub repo to Cloud Build targeting `cloudbuild.yaml`.
 2. Open **Cloud Run -> Jobs -> Create Job**:
    - **Container image URL**: `<region>-docker.pkg.dev/<project-id>/cmssearch/ingest:latest`
    - **Job name**: `cmssearch-npd-ingest`
-   - **Capacity**: `16 GiB` memory, `4` vCPU, **Task timeout**: `43200` seconds (the first full load geocodes and inserts everything; later daily runs are incremental and much shorter), **Max retries**: `1`
+   - **Capacity**: `16 GiB` memory, `4` vCPU, **Task timeout**: `86400` seconds (the first full load geocodes ~376k addresses and inserts every row at <= 3.5 D1 requests/s; later daily runs are incremental and much shorter), **Max retries**: `1`
    - **Variables & Secrets -> Reference a secret** (only these two entries):
      - `CLOUDFLARE_API_TOKEN` -> Secret `cf-api-token`, Version `latest`
      - `CLOUDFLARE_ACCOUNT_ID` -> Secret `cf-account-id`, Version `latest`

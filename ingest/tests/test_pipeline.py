@@ -697,3 +697,45 @@ def test_geocoder_transient_census_error_does_not_poison_cache(tmp_path: Path, m
 
 
 
+
+
+def test_fetch_cms_manifest_from_spa_runtime_config(monkeypatch) -> None:
+    """directory.cms.gov serves an Angular SPA: discover manifest.json via runtime config, keep file URLs on CMS."""
+    import httpx
+
+    import ingest.manifest as man
+
+    spa_html = '<!doctype html><html><head><link rel="manifest" href="/manifest.json"></head><body><npdp-root></npdp-root></body></html>'
+    files = {
+        f"{key}.ndjson": {"compressed_bytes": 1000 + i, "original_bytes": 9000, "compression_ratio_pct": 90.0}
+        for i, key in enumerate(man.REQUIRED_RESOURCES + ["03-Endpoint"])
+    }
+    manifest_body = {"compression_algorithm": "zstd", "generated_at": "2026-12-09", "files": files}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://directory.cms.gov/downloads":
+            return httpx.Response(200, text=spa_html, headers={"content-type": "text/html"})
+        if url == "https://directory.cms.gov/assets/runtime-config.json":
+            return httpx.Response(200, json={"dataDownloadsManifestUrl": "/downloads/manifest.json"})
+        if url == "https://directory.cms.gov/downloads/manifest.json":
+            return httpx.Response(302, headers={"location": "https://bulk.s3.amazonaws.com/manifest.json?X-Amz-Signature=abc"})
+        if url.startswith("https://bulk.s3.amazonaws.com/manifest.json"):
+            return httpx.Response(200, json=manifest_body)
+        return httpx.Response(404, text="not found")
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        man.httpx, "Client", lambda *a, **kw: real_client(*a, **{**kw, "transport": httpx.MockTransport(handler)})
+    )
+
+    m = man.fetch_cms_manifest("https://directory.cms.gov/downloads")
+    assert m.release_date == "2026-12-09"
+    assert set(m.files) == set(man.REQUIRED_RESOURCES)
+    org = m.iter_files("01-Organization")[0]
+    assert org.url == "https://directory.cms.gov/downloads/01-Organization.ndjson.zst"
+    assert org.name == "01-Organization.ndjson.zst"
+    assert org.size_bytes == 1000
+    # A size change in any file must change the manifest hash (no per-file dates or checksums in this shape)
+    files["02-Location.ndjson"]["compressed_bytes"] += 1
+    assert man.fetch_cms_manifest("https://directory.cms.gov/downloads").manifest_hash != m.manifest_hash
