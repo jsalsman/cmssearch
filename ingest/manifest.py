@@ -137,6 +137,7 @@ def parse_manifest_json(data: dict[str, Any], base_url: str) -> ReleaseManifest:
         or data.get("release")
         or data.get("published_at")
         or data.get("date")
+        or data.get("generated_at")
         or ""
     ).strip()
 
@@ -163,6 +164,12 @@ def parse_manifest_json(data: dict[str, Any], base_url: str) -> ReleaseManifest:
     for entry in raw_entries:
         raw_name = str(entry.get("filename") or entry.get("name") or entry.get("file") or entry.get("type") or "")
         raw_url = html.unescape(str(entry.get("url") or entry.get("download_url") or entry.get("href") or "")).strip()
+        if not raw_url and raw_name.lower().endswith(".ndjson"):
+            # directory.cms.gov manifest shape: {"files": {"01-Organization.ndjson": {...sizes}}} with each
+            # file served as "<name>.zst" next to manifest.json (the SPA derives download links the same way).
+            raw_url = f"{raw_name}.zst"
+        elif not raw_url and raw_name.lower().endswith(".ndjson.zst"):
+            raw_url = raw_name
         resolved_url = urljoin(base_url, raw_url) if raw_url else ""
         key = _canonical_resource_key(raw_name or _safe_filename_from_url(resolved_url, ""))
         if not key:
@@ -185,7 +192,13 @@ def parse_manifest_json(data: dict[str, Any], base_url: str) -> ReleaseManifest:
             or entry.get("md5")
             or ""
         ).strip()
-        size_bytes = int(entry.get("compressed_size") or entry.get("size_bytes") or entry.get("size") or 0)
+        size_bytes = int(
+            entry.get("compressed_size")
+            or entry.get("compressed_bytes")
+            or entry.get("size_bytes")
+            or entry.get("size")
+            or 0
+        )
         files.setdefault(key, []).append(
             ReleaseFile(
                 name=file_name,
@@ -234,6 +247,26 @@ def _discover_candidate_manifest_urls(page_html: str, page_url: str) -> list[str
     return candidates
 
 
+def _spa_manifest_candidates(client: httpx.Client, page_url: str, requested_url: str) -> list[str]:
+    """Manifest URLs for the directory.cms.gov Angular SPA, whose downloads HTML contains no data links.
+
+    The SPA reads dataDownloadsManifestUrl from /assets/runtime-config.json (currently /downloads/manifest.json).
+    """
+    candidates: list[str] = []
+    try:
+        cfg_resp = client.get(urljoin(page_url, "/assets/runtime-config.json"), headers={"Accept": "application/json"})
+        if cfg_resp.status_code == 200 and "json" in cfg_resp.headers.get("content-type", "").lower():
+            configured = str((cfg_resp.json() or {}).get("dataDownloadsManifestUrl") or "").strip()
+            if configured:
+                candidates.append(urljoin(page_url, configured))
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        logger.debug("No usable SPA runtime config at %s: %s", page_url, exc)
+    conventional = requested_url.rstrip("/") + "/manifest.json"
+    if conventional not in candidates:
+        candidates.append(conventional)
+    return candidates
+
+
 def validate_manifest(manifest: ReleaseManifest) -> None:
     """Reject incomplete manifests missing required CMS NPD resource files or download locations."""
     missing = [key for key in REQUIRED_RESOURCES if not manifest.iter_files(key)]
@@ -263,16 +296,24 @@ def fetch_cms_manifest(downloads_url: str, manifest_url: str = "") -> ReleaseMan
 
         content_type = resp.headers.get("content-type", "").lower()
         if "json" in content_type or resp.text.lstrip().startswith("{"):
-            manifest = parse_manifest_json(resp.json(), str(resp.url))
+            # Resolve relative file links against the URL we asked for, not a redirect target: CMS redirects
+            # manifest.json and each .zst to short-lived presigned S3 URLs, so file URLs must stay on
+            # directory.cms.gov to get a fresh signature at download time.
+            manifest = parse_manifest_json(resp.json(), target_url)
             validate_manifest(manifest)
             return manifest
 
-        # Try all candidate JSON manifest links in the downloads HTML, falling through on non-NPD JSONs
-        for candidate_url in _discover_candidate_manifest_urls(resp.text, str(resp.url)):
+        # Try candidate JSON manifests: the SPA's runtime config, the conventional <downloads>/manifest.json,
+        # then JSON links in the downloads HTML, falling through on non-NPD JSONs
+        candidates = _spa_manifest_candidates(client, str(resp.url), target_url)
+        for found in _discover_candidate_manifest_urls(resp.text, str(resp.url)):
+            if found not in candidates:
+                candidates.append(found)
+        for candidate_url in candidates:
             try:
                 m_resp = client.get(candidate_url, headers={"Accept": "application/json"})
                 m_resp.raise_for_status()
-                parsed = parse_manifest_json(m_resp.json(), str(m_resp.url))
+                parsed = parse_manifest_json(m_resp.json(), candidate_url)
                 validate_manifest(parsed)
                 return parsed
             except Exception as exc:
