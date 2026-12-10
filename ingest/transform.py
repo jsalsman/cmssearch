@@ -22,7 +22,7 @@ import zstandard as zstd
 
 from ingest.config import IngestConfig, stable_int_id
 from ingest.geocode import geocode_missing_locations, normalize_address_key
-from ingest.manifest import ReleaseManifest, download_release_file
+from ingest.manifest import ReleaseManifest, download_release_file, validate_manifest
 from ingest.storage import StateStore
 
 logger = logging.getLogger(__name__)
@@ -678,6 +678,9 @@ def run_transform(
         con.execute("CREATE TABLE specialties AS SELECT id, nucc_code, display_name FROM _spec_lookup ORDER BY id;")
         con.unregister("_spec_lookup")
 
+        # Validate all required CMS NPD resources are present before downloading or exporting
+        validate_manifest(manifest)
+
         # Stream each required .ndjson.zst release file
         ingest_counts: dict[str, int] = {}
         handlers = [
@@ -690,11 +693,7 @@ def run_transform(
             ("08-OrganizationAffiliation", _ingest_org_affiliations),
         ]
         for key, fn in handlers:
-            rel_file = manifest.files.get(key)
-            if not rel_file:
-                logger.warning("Manifest missing optional/expected file %s; skipping", key)
-                ingest_counts[key] = 0
-                continue
+            rel_file = manifest.files[key]
             local_file = download_release_file(rel_file, downloads_dir)
             ingest_counts[key] = fn(con, local_file)
             logger.info("Stream-ingested %s: %d projected rows", key, ingest_counts[key])
@@ -972,6 +971,12 @@ def run_transform(
             LEFT JOIN prac_names pn ON pn.location_id = l.id;
             """
         )
+
+        loc_total_row = con.execute("SELECT COUNT(*) FROM locations").fetchone()
+        if not loc_total_row or int(loc_total_row[0]) == 0:
+            raise RuntimeError(
+                "Transformed CMS NPD release produced 0 valid locations; aborting before exporting snapshot."
+            )
 
         # Export all normalized tables to Parquet snapshot directory
         table_counts: dict[str, int] = {}

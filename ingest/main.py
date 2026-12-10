@@ -17,16 +17,19 @@ import logging
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 from ingest.config import IngestConfig
 from ingest.diff_and_sync import (
     CloudflareD1Client,
     apply_diff_to_d1,
     ensure_remote_d1_schema,
+    fetch_local_d1_release_meta,
     fetch_remote_d1_release_meta,
+    mark_pages_deployed_in_d1,
     resolve_or_create_d1_database,
 )
-from ingest.manifest import fetch_cms_manifest, has_release_changed
+from ingest.manifest import fetch_cms_manifest, has_release_changed, validate_manifest
 from ingest.pages_deploy import deploy_cloudflare_pages
 from ingest.sample_data import generate_sample_release
 from ingest.storage import auto_detect_state_store
@@ -94,8 +97,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
     )
 
     # 1. Auto-discover (or create) Cloudflare D1 database 'cmssearch' & bootstrap schema when remote
-    remote_d1_meta: dict[str, str] | None = None
-    if not config.local_d1:
+    d1_meta: dict[str, str] | None = None
+    if config.local_d1:
+        d1_meta = fetch_local_d1_release_meta(config.local_d1_sqlite_path)
+    else:
         config.cloudflare_d1_database_id = resolve_or_create_d1_database(
             account_id=config.cloudflare_account_id,
             api_token=config.cloudflare_api_token,
@@ -110,11 +115,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
         )
         try:
             ensure_remote_d1_schema(bootstrap_client)
-            remote_d1_meta = fetch_remote_d1_release_meta(bootstrap_client)
+            d1_meta = fetch_remote_d1_release_meta(bootstrap_client)
         finally:
             bootstrap_client.close()
 
-    # 2. Manifest discovery / sample generation
+    # 2. Manifest discovery / sample generation (strictly validated before any transform or sync)
     if config.sample_mode:
         sample_dir = config.work_dir / "sample_ndjson"
         logger.info("Running in --sample mode (release_date=%s)...", args.release_date)
@@ -125,6 +130,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             downloads_url=config.cms_downloads_url,
             manifest_url=config.cms_manifest_url,
         )
+    validate_manifest(manifest)
 
     logger.info(
         "Manifest release_date=%s hash=%s files=%d",
@@ -133,21 +139,24 @@ def run_pipeline(args: argparse.Namespace) -> int:
         len(manifest.files),
     )
 
-    # 3. Early exit if unchanged (checked via GCS/local state AND remote D1 release_meta fallback)
-    if not config.force:
-        unchanged_in_store = not has_release_changed(manifest, store)
-        unchanged_in_d1 = bool(
-            remote_d1_meta
-            and remote_d1_meta.get("release_date") == manifest.release_date
-            and remote_d1_meta.get("manifest_hash") == manifest.manifest_hash
+    # 3. Distinguish D1 sync completion vs full pipeline (D1 + Pages deploy + snapshot persistence)
+    d1_already_synced = bool(
+        d1_meta
+        and d1_meta.get("release_date") == manifest.release_date
+        and d1_meta.get("manifest_hash") == manifest.manifest_hash
+    )
+    pages_already_deployed = config.skip_pages_deploy or bool(
+        d1_meta and d1_meta.get("pages_deployed_hash") == manifest.manifest_hash
+    )
+    store_up_to_date = not has_release_changed(manifest, store)
+
+    if not config.force and d1_already_synced and pages_already_deployed and (store_up_to_date or not store.is_gcs):
+        logger.info(
+            "CMS NPD release %s (%s) already synced and deployed; exiting with status 0.",
+            manifest.release_date,
+            manifest.manifest_hash[:12],
         )
-        if unchanged_in_store or unchanged_in_d1:
-            logger.info(
-                "CMS NPD release %s (%s) already ingested; exiting with status 0.",
-                manifest.release_date,
-                manifest.manifest_hash[:12],
-            )
-            return 0
+        return 0
 
     # 4. Download prior Parquet snapshot (if any) for DuckDB diffing
     prev_snapshot_dir = config.work_dir / "prev_snapshot"
@@ -168,18 +177,31 @@ def run_pipeline(args: argparse.Namespace) -> int:
         snapshot_dir=new_snapshot_dir,
     )
 
-    # 6. Diff Parquet snapshots in DuckDB and apply batched changes to D1 (updating release_meta last)
-    sync_summary = apply_diff_to_d1(
-        new_snapshot_dir=new_snapshot_dir,
-        prev_snapshot_dir=prev_snapshot_dir if has_prev_snapshot else None,
-        manifest=manifest,
-        config=config,
-    )
+    # 6. Apply D1 diff unless D1 already completed for this exact manifest (e.g., resuming after Pages failure)
+    sync_summary: dict[str, Any]
+    if d1_already_synced and not config.force:
+        logger.info(
+            "D1 already holds release %s (%s); skipping redundant D1 sync and resuming remaining steps.",
+            manifest.release_date,
+            manifest.manifest_hash[:12],
+        )
+        sync_summary = {"resumed_skip": True, "release_date": manifest.release_date}
+    else:
+        sync_summary = apply_diff_to_d1(
+            new_snapshot_dir=new_snapshot_dir,
+            prev_snapshot_dir=prev_snapshot_dir if has_prev_snapshot else None,
+            manifest=manifest,
+            config=config,
+        )
 
     # 7. Publish refreshed static SPA + Pages Functions (including updated plans.json) to Cloudflare Pages
     pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
 
-    # 8. Persist new Parquet snapshot & manifest state to GCS / local state ONLY after D1 + Pages succeed
+    # 8. Mark Pages deployment completed in D1 only when Pages actually deployed
+    if not pages_summary.get("skipped", False):
+        mark_pages_deployed_in_d1(manifest=manifest, config=config)
+
+    # 9. Persist new Parquet snapshot & manifest state to GCS / local state ONLY after D1 + Pages succeed
     safe_date = manifest.release_date.replace("/", "-")
     store.upload_directory(new_snapshot_dir, f"snapshots/{safe_date}")
     store.upload_directory(new_snapshot_dir, "snapshots/latest")

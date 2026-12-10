@@ -174,3 +174,223 @@ def test_sample_ingest_diff_and_query_plans(tmp_path: Path, monkeypatch) -> None
         assert meta2 == ("2026-12-09",)
     finally:
         con.close()
+
+
+def test_parent_updates_preserve_foreign_key_children(tmp_path: Path, monkeypatch) -> None:
+    """Updating an organization name or location phone must NOT cascade-delete child junctions or null org_id."""
+    import duckdb
+
+    from ingest.config import IngestConfig
+    from ingest.diff_and_sync import apply_diff_to_d1
+    from ingest.manifest import ReleaseManifest
+
+    state_dir = tmp_path / "state"
+    work_dir = tmp_path / "work"
+    db_path = tmp_path / "fk_test.sqlite"
+    _init_sqlite_from_migration(db_path)
+
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(work_dir))
+
+    args_v1 = parse_args(
+        ["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-02"]
+    )
+    assert run_pipeline(args_v1) == 0
+
+    prev_snap = state_dir / "snapshots" / "latest"
+    new_snap = tmp_path / "mutated_snap"
+    new_snap.mkdir()
+    for p in prev_snap.glob("*.parquet"):
+        (new_snap / p.name).write_bytes(p.read_bytes())
+
+    # Mutate ONLY parent tables (rename org-mgh, change loc-mgh-main phone) leaving junctions unchanged
+    dcon = duckdb.connect(":memory:")
+    try:
+        dcon.execute(
+            f"COPY (SELECT id, CASE WHEN id='org-mgh' THEN 'Mass General Renamed' ELSE name END AS name, type "
+            f"FROM read_parquet('{(prev_snap / 'organizations.parquet').as_posix()}')) "
+            f"TO '{(new_snap / 'organizations.parquet').as_posix()}' (FORMAT PARQUET);"
+        )
+        dcon.execute(
+            f"COPY (SELECT id, fhir_id, name, address, city, state, zip, "
+            f"CASE WHEN fhir_id='loc-mgh-main' THEN '(617) 726-9999' ELSE phone END AS phone, "
+            f"lat, lon, org_id, provider_type, accepting_new_patients, practitioner_count, primary_specialty "
+            f"FROM read_parquet('{(prev_snap / 'locations.parquet').as_posix()}')) "
+            f"TO '{(new_snap / 'locations.parquet').as_posix()}' (FORMAT PARQUET);"
+        )
+    finally:
+        dcon.close()
+
+    cfg = IngestConfig.from_env()
+    cfg.local_d1 = True
+    cfg.local_d1_sqlite_path = db_path
+    manifest_v2 = ReleaseManifest(release_date="2026-12-09", manifest_hash="mutated-hash-v2")
+    summary = apply_diff_to_d1(new_snap, prev_snap, manifest_v2, cfg)
+
+    assert summary["tables"]["organizations"]["upserts"] == 1
+    assert summary["tables"]["locations"]["upserts"] == 1
+    assert summary["tables"]["location_specialties"]["upserts"] == 0
+    assert summary["tables"]["location_networks"]["upserts"] == 0
+    assert summary["tables"]["location_practitioners"]["upserts"] == 0
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        mgh = con.execute(
+            "SELECT id, phone, org_id FROM locations WHERE fhir_id = 'loc-mgh-main'"
+        ).fetchone()
+        assert mgh is not None
+        loc_id, phone, org_id = mgh
+        assert phone == "(617) 726-9999"
+        assert org_id == "org-mgh"
+        assert con.execute("SELECT COUNT(*) FROM location_specialties WHERE location_id = ?", (loc_id,)).fetchone()[0] == 6
+        assert con.execute("SELECT COUNT(*) FROM location_networks WHERE location_id = ?", (loc_id,)).fetchone()[0] == 6
+        assert con.execute("SELECT COUNT(*) FROM location_practitioners WHERE location_id = ?", (loc_id,)).fetchone()[0] == 3
+    finally:
+        con.close()
+
+
+def test_reconcile_without_prior_snapshot_deletes_removed_rows(tmp_path: Path, monkeypatch) -> None:
+    """Without a prior Parquet snapshot (ephemeral Cloud Run without GCS), removed locations/junctions are purged from D1."""
+    import duckdb
+
+    from ingest.config import IngestConfig
+    from ingest.diff_and_sync import apply_diff_to_d1
+    from ingest.manifest import ReleaseManifest
+
+    state_dir = tmp_path / "state"
+    work_dir = tmp_path / "work"
+    db_path = tmp_path / "reconcile_test.sqlite"
+    _init_sqlite_from_migration(db_path)
+
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(work_dir))
+
+    args_v1 = parse_args(
+        ["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-02"]
+    )
+    assert run_pipeline(args_v1) == 0
+
+    prev_snap = state_dir / "snapshots" / "latest"
+    new_snap = tmp_path / "pruned_snap"
+    new_snap.mkdir()
+    for p in prev_snap.glob("*.parquet"):
+        (new_snap / p.name).write_bytes(p.read_bytes())
+
+    # Remove loc-boston-eye from v2 snapshot (locations + junctions + fts)
+    dcon = duckdb.connect(":memory:")
+    try:
+        removed_id = dcon.execute(
+            f"SELECT id FROM read_parquet('{(prev_snap / 'locations.parquet').as_posix()}') WHERE fhir_id='loc-boston-eye'"
+        ).fetchone()[0]
+        dcon.execute(
+            f"COPY (SELECT * FROM read_parquet('{(prev_snap / 'locations.parquet').as_posix()}') WHERE id <> {removed_id}) "
+            f"TO '{(new_snap / 'locations.parquet').as_posix()}' (FORMAT PARQUET);"
+        )
+        for jtbl in ("location_practitioners", "location_specialties", "location_networks", "name_fts_source"):
+            dcon.execute(
+                f"COPY (SELECT * FROM read_parquet('{(prev_snap / f'{jtbl}.parquet').as_posix()}') WHERE location_id <> {removed_id}) "
+                f"TO '{(new_snap / f'{jtbl}.parquet').as_posix()}' (FORMAT PARQUET);"
+            )
+    finally:
+        dcon.close()
+
+    # Pass prev_snapshot_dir=None to simulate Cloud Run without persistent GCS
+    cfg = IngestConfig.from_env()
+    cfg.local_d1 = True
+    cfg.local_d1_sqlite_path = db_path
+    manifest_v2 = ReleaseManifest(release_date="2026-12-09", manifest_hash="reconcile-v2")
+    summary = apply_diff_to_d1(new_snap, None, manifest_v2, cfg)
+
+    assert summary["reconciled_from_d1"] is True
+    assert summary["tables"]["locations"]["deletes"] == 1
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM locations").fetchone()[0] == 19
+        assert con.execute("SELECT COUNT(*) FROM locations_rtree").fetchone()[0] == 19
+        assert con.execute("SELECT COUNT(*) FROM name_fts").fetchone()[0] == 19
+        assert con.execute("SELECT COUNT(*) FROM locations WHERE fhir_id = 'loc-boston-eye'").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM name_fts WHERE name_fts MATCH '\"Beacon\"*'").fetchone()[0] == 0
+    finally:
+        con.close()
+
+
+def test_resume_pages_deploy_after_partial_failure(tmp_path: Path, monkeypatch) -> None:
+    """If D1 sync succeeds but Pages deployment fails, the next run resumes deployment instead of exiting early."""
+    import pytest
+
+    import ingest.main as main_mod
+
+    state_dir = tmp_path / "state"
+    work_dir = tmp_path / "work"
+    db_path = tmp_path / "resume_test.sqlite"
+    _init_sqlite_from_migration(db_path)
+
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(work_dir))
+
+    deploy_calls = {"count": 0}
+
+    def flaky_deploy(config, manifest):
+        deploy_calls["count"] += 1
+        if deploy_calls["count"] == 1:
+            raise RuntimeError("Transient Cloudflare Pages 502 error")
+        return {"skipped": False, "project": config.cloudflare_pages_project_name}
+
+    monkeypatch.setattr(main_mod, "deploy_cloudflare_pages", flaky_deploy)
+
+    args = parse_args(["--sample", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-02"])
+
+    # Run 1: D1 sync succeeds, Pages deploy raises
+    with pytest.raises(RuntimeError, match="Transient Cloudflare Pages 502"):
+        run_pipeline(args)
+    assert deploy_calls["count"] == 1
+
+    # Verify D1 has release_date set, but pages_deployed_hash is still empty
+    con = sqlite3.connect(str(db_path))
+    try:
+        row = con.execute("SELECT release_date, manifest_hash, pages_deployed_hash FROM release_meta WHERE id = 1").fetchone()
+        assert row is not None and row[0] == "2026-12-02" and row[2] == ""
+    finally:
+        con.close()
+
+    # Run 2: Retry MUST NOT exit early; resumes Pages deploy and records pages_deployed_hash
+    assert run_pipeline(args) == 0
+    assert deploy_calls["count"] == 2
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        row = con.execute("SELECT release_date, manifest_hash, pages_deployed_hash FROM release_meta WHERE id = 1").fetchone()
+        assert row is not None and row[2] == row[1]
+    finally:
+        con.close()
+
+    # Run 3: Now fully complete -> exits early without calling Pages deploy again
+    assert run_pipeline(args) == 0
+    assert deploy_calls["count"] == 2
+
+
+def test_incomplete_manifest_rejected_before_transform(tmp_path: Path) -> None:
+    """Incomplete or empty manifests must fail fast before writing snapshots or wiping D1."""
+    import pytest
+
+    from ingest.config import IngestConfig
+    from ingest.manifest import ReleaseFile, ReleaseManifest, validate_manifest
+    from ingest.storage import StateStore
+    from ingest.transform import run_transform
+
+    empty_manifest = ReleaseManifest(release_date="2026-12-02", manifest_hash="empty", files={})
+    with pytest.raises(ValueError, match="Incomplete CMS NPD manifest"):
+        validate_manifest(empty_manifest)
+
+    partial_manifest = ReleaseManifest(
+        release_date="2026-12-02",
+        manifest_hash="partial",
+        files={"01-Organization": ReleaseFile(name="01-Organization.ndjson.zst", url="https://example.invalid/org.zst")},
+    )
+    cfg = IngestConfig.from_env()
+    cfg.work_dir = tmp_path / "work"
+    store = StateStore(local_dir=tmp_path / "state")
+    with pytest.raises(ValueError, match="02-Location"):
+        run_transform(partial_manifest, cfg, store, tmp_path / "snap")
+

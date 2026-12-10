@@ -150,6 +150,26 @@ def _discover_manifest_url_from_html(html: str, page_url: str) -> str | None:
     return None
 
 
+def validate_manifest(manifest: ReleaseManifest) -> None:
+    """Reject incomplete manifests missing required CMS NPD resource files or download locations."""
+    missing = [key for key in REQUIRED_RESOURCES if key not in manifest.files]
+    if missing:
+        raise ValueError(
+            f"Incomplete CMS NPD manifest (release_date={manifest.release_date!r}): "
+            f"missing required resources: {', '.join(missing)}"
+        )
+    unusable = [
+        key
+        for key in REQUIRED_RESOURCES
+        if not manifest.files[key].url and not (manifest.files[key].local_path and manifest.files[key].local_path.exists())
+    ]
+    if unusable:
+        raise ValueError(
+            f"Incomplete CMS NPD manifest (release_date={manifest.release_date!r}): "
+            f"missing download URL/path for: {', '.join(unusable)}"
+        )
+
+
 def fetch_cms_manifest(downloads_url: str, manifest_url: str = "") -> ReleaseManifest:
     """Fetch the CMS NPD manifest JSON from explicit manifest_url or by discovering it from downloads_url."""
     with httpx.Client(timeout=30.0, follow_redirects=True) as client:
@@ -159,20 +179,26 @@ def fetch_cms_manifest(downloads_url: str, manifest_url: str = "") -> ReleaseMan
 
         content_type = resp.headers.get("content-type", "").lower()
         if "json" in content_type or resp.text.lstrip().startswith("{"):
-            return parse_manifest_json(resp.json(), str(resp.url))
+            manifest = parse_manifest_json(resp.json(), str(resp.url))
+            validate_manifest(manifest)
+            return manifest
 
         discovered = _discover_manifest_url_from_html(resp.text, str(resp.url))
         if discovered:
             m_resp = client.get(discovered, headers={"Accept": "application/json"})
             m_resp.raise_for_status()
-            return parse_manifest_json(m_resp.json(), str(m_resp.url))
+            manifest = parse_manifest_json(m_resp.json(), str(m_resp.url))
+            validate_manifest(manifest)
+            return manifest
 
         # Fallback: scrape direct .ndjson.zst links from downloads HTML page
         links = re.findall(r'href=["\']([^"\']*\.ndjson\.zst[^"\']*)["\']', resp.text, re.IGNORECASE)
         date_match = re.search(r"Release date[^0-9]*(\d{2}/\d{2}/\d{2,4}|\d{4}-\d{2}-\d{2})", resp.text, re.IGNORECASE)
         release_date = date_match.group(1) if date_match else "unknown"
         entries = [{"name": link.rsplit("/", 1)[-1], "url": urljoin(str(resp.url), link)} for link in links]
-        return parse_manifest_json({"release_date": release_date, "files": entries}, str(resp.url))
+        manifest = parse_manifest_json({"release_date": release_date, "files": entries}, str(resp.url))
+        validate_manifest(manifest)
+        return manifest
 
 
 def has_release_changed(manifest: ReleaseManifest, store: StateStore) -> bool:
