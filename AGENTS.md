@@ -12,23 +12,37 @@ High-signal architecture invariants, verified pitfalls, and fast verification co
    - 52 bits stays strictly positive and safely inside JavaScript `Number.MAX_SAFE_INTEGER` (2^53 - 1) for JSON/URL serialization.
    - Changing the hash namespace or algorithm invalidates deep links and forces full table re-writes on the next Parquet diff.
 3. **Specialty integer IDs are append-only**: In `scripts/specialty_thesaurus.yaml`, never renumber or reuse existing `specialties[].id` integers—D1 `location_specialties` and shared URLs (`?specialty_ids=...`) depend on them. Always run `python3 scripts/build_thesaurus.py` after editing the YAML.
-4. **Update `release_meta` LAST & track Pages deploy separately**: In `ingest/diff_and_sync.py`, `release_meta` (`release_date`, `manifest_hash`) is updated as the final SQL statement of D1 sync with `pages_deployed_hash = ''`, and `pages_deployed_hash` is set only after `deploy_cloudflare_pages()` succeeds so a failed Pages deploy automatically resumes on the next retry.
-5. **Never use `INSERT OR REPLACE` on tables with FK children**: `INSERT OR REPLACE` deletes the parent row first, cascading `ON DELETE CASCADE` / `ON DELETE SET NULL` to `location_specialties`, `location_networks`, `location_practitioners`, and `locations.org_id`. Always use `INSERT ... ON CONFLICT (...) DO UPDATE SET ...` (or `DO NOTHING` for pure junctions), and keep `PRAGMA foreign_keys = ON` during local SQLite sync so tests match remote D1.
-6. **FTS5 virtual table updates require delete-before-insert**: Do not use `INSERT OR REPLACE` on `name_fts`. Always `DELETE FROM name_fts WHERE rowid IN (...)` before `INSERT INTO name_fts (rowid, ...)`.
-7. **Reject incomplete manifests & reconcile snapshot-less/interrupted runs**: Validate all 7 required CMS NPD resources (`validate_manifest()`) before transforming so partial upstream responses cannot wipe D1. Persist snapshots to immutable `snapshots/<manifest_hash>/` prefixes (never overwrite `snapshots/latest` in place), set `release_meta.sync_in_progress = 1` before remote D1 mutations, and reconcile stale PKs (including `locations_rtree` and `name_fts` directly) whenever a prior snapshot is absent, drifted, or interrupted.
-8. **Memory-bounded streaming & D1 limits**: Production CMS NPD files expand to ~39 GB uncompressed and Cloud Run `/tmp` is in-memory `tmpfs`. Unlink each `.ndjson.zst` immediately after streaming, drop `raw_*` staging tables in DuckDB, stream Parquet diffs via `.fetchmany()` into byte-bounded SQL statements (`<= 45 KB`, strictly `< 100 KB` D1 cap), and keep D1 API rate `<= 3.5 req/s` honoring `Retry-After`.
+4. **Update `release_meta` LAST & track Pages deploy separately**: In `ingest/diff_and_sync.py`, `release_meta` (`release_date`, `manifest_hash`, `sync_in_progress = 0`) is updated as the final SQL statement of D1 sync with `pages_deployed_hash = ''`, and `pages_deployed_hash` is set only after `deploy_cloudflare_pages()` succeeds so a failed Pages deploy resumes cleanly on retry (using `snapshots/<manifest_hash>/plans.json` without re-downloading 2.9 GB).
+5. **Never use `INSERT OR REPLACE` on tables with FK children**: `INSERT OR REPLACE` deletes the parent row first, cascading `ON DELETE CASCADE` / `ON DELETE SET NULL` to `location_specialties`, `location_networks`, `location_practitioners`, and `locations.org_id`. Always use `INSERT ... ON CONFLICT (...) DO UPDATE SET ...` (or `DO NOTHING` for pure junctions)—including in generated SQL seeds (`scripts/build_thesaurus.py`)—and keep `PRAGMA foreign_keys = ON` during local SQLite sync so tests match remote D1.
+6. **FTS5 updates must be atomic delete-before-insert**: Never use `INSERT OR REPLACE` on `name_fts`, and never split a batch's `DELETE FROM name_fts` and `INSERT INTO name_fts` across separate HTTP requests (timeout retries would fail with `UNIQUE constraint failed: name_fts.rowid`). Delete stale `name_fts` and `locations_rtree` rows *before* deleting `locations`.
+7. **Reject incomplete manifests & reconcile drifted/interrupted runs**: Validate all 7 required CMS NPD resources (`validate_manifest()`) and reject 0-location transforms before exporting snapshots. Persist snapshots to immutable `snapshots/<manifest_hash>/` prefixes (never overwrite `snapshots/latest` in place), write `sync_in_progress = 1` (with `release_date = 'unseeded'`, never `''`) before remote D1 mutations, and reconcile stale PKs—including `locations_rtree` and `name_fts` directly—whenever a prior snapshot is absent, mismatched with D1, or interrupted.
+8. **Memory-bounded streaming & Cloudflare D1 hard limits**: Production CMS NPD files expand to ~39 GB uncompressed and Cloud Run `/tmp` is in-memory `tmpfs`. Unlink each `.ndjson.zst` immediately after streaming, `DROP TABLE raw_*` in DuckDB, defer downloading `prev_snapshot` until after DuckDB transform closes, keep `DUCKDB_MEMORY_LIMIT <= 6GB` on 16 GiB Cloud Run, cap `name_fts_source.practitioner_names` at 8,000 chars, stream diffs via `.fetchmany()` into byte-bounded SQL statements (`<= 45 KB`, strictly `< 100 KB` D1 cap), and keep D1 API rate `<= 3.5 req/s` honoring `Retry-After` without retrying permanent 4xx errors.
 9. **Cloud Build target**: Always build the Cloud Run Job image via `gcloud builds submit --config=cloudbuild.yaml` (not `--file=ingest/Dockerfile`, which `gcloud builds submit` does not support).
 
 ---
 
 ## 2. Hard-Won Pitfalls & Gotchas
 
-- **`wrangler pages dev` `--d1=DB` pitfall**: Do **not** pass `--d1=DB` on the CLI when running `wrangler pages dev`. Passing `--d1=DB` overrides `wrangler.toml` with an anonymous `local-DB` SQLite file instead of the `cmssearch` database migrated by `wrangler d1 migrations apply cmssearch --local`. Always run `npm run dev:pages` (`wrangler pages dev web/dist --port 8788`), which reads `[[d1_databases]]` from `wrangler.toml`.
-- **`EXPLAIN QUERY PLAN` discipline on `/api/bbox`**: Keep `locations_rtree` as the driving spatial lookup and filter specialties/networks via correlated `EXISTS` probes (`location_specialties`, `location_networks`). Both covering indexes (`sqlite_autoindex_*` and `idx_location_*`) keep D1 rows read minimal. Re-verify with `wrangler d1 execute cmssearch --local --command "EXPLAIN QUERY PLAN ..."` whenever changing SQL in `functions/api/bbox.ts`.
-- **OpenFreeMap attribution duplication**: `https://tiles.openfreemap.org/styles/liberty` already embeds OpenFreeMap + OpenStreetMap attribution in its style JSON. Do not add duplicate `customAttribution` to MapLibre's `AttributionControl`.
-- **Map overlay clearance**: Keep `.facility-drawer` `bottom >= 38px` (clears MapLibre attribution) and `.map-floating-top` anchored left below `.map-legend` (`top: 56px; left: 14px;`) so opening the drawer never overlaps the "Search this area" button.
-- **Docker build must include `functions/`**: `ingest/Dockerfile` deploys Cloudflare Pages via `wrangler pages deploy` from `/app`. Keep `COPY functions/ ./functions/` and `COPY wrangler.toml ./wrangler.toml` in the runtime image so `/api/*` Pages Functions deploy alongside `web/dist`.
-- **npm 12+ install scripts**: Platform binaries (`@esbuild/*`, `@cloudflare/workerd-*`) install via optionalDependencies; if an environment blocks postinstall scripts and fails to find a binary, approve `esbuild` and `workerd` explicitly.
+### Cloudflare D1 & Pages Functions
+- **`wrangler pages dev` `--d1=DB` pitfall**: Do **not** pass `--d1=DB` on the CLI when running `wrangler pages dev`. Passing `--d1=DB` overrides `wrangler.toml` with an anonymous `local-DB` SQLite file instead of the `cmssearch` database migrated by `wrangler d1 migrations apply cmssearch --local`. Always run `npm run dev:pages` (`wrangler pages dev web/dist --port 8788`).
+- **`Cache-Control: s-maxage` alone does NOT cache Pages Functions**: Cloudflare's CDN does not automatically cache extensionless JSON responses from dynamic Pages Functions. Always wrap read handlers in `withEdgeCache()` (`functions/_lib/cache.ts`), which uses `caches.default.match/put`, supports `If-None-Match` -> `304`, keys `ETag`/`_cv` to `manifest_hash` (not `release_date` alone), and never caches `""` or `"unseeded"`.
+- **SQLite index & FK deletion traps**: Composite `PRIMARY KEY (a, b)` already creates a covering autoindex on `(a, b)`—never add redundant `CREATE INDEX ... (a, b)`. Conversely, every FK child column referenced by parent deletes with `foreign_keys = ON` MUST have a leading index (e.g., `idx_location_practitioners_prac(practitioner_id)` in `migrations/0002_index_cleanup.sql`), or every deleted parent full-scans the junction table.
+- **`EXPLAIN QUERY PLAN` & R*Tree discipline on `/api/bbox`**:
+  - SQLite `rtree` stores 32-bit floats, so always use overlap predicates (`rt.max_lat >= south AND rt.min_lat <= north`), not `min_lat >= south AND max_lat <= north`.
+  - Handle antimeridian wrap (`west > east`) via two `UNION ALL` range branches (`[west, 180]` and `[-180, east]`)—an `OR` predicate disables R*Tree longitude indexing.
+  - Bound `radius_miles <= 100`, skip SQL distance `ORDER BY` when unbounded over wide viewports (`> 3°`), filter on exact unrounded Haversine distance *before* rounding and computing `truncated`, and re-verify with `wrangler d1 execute cmssearch --local --command "EXPLAIN QUERY PLAN ..."` after any SQL change.
+- **Keep `/api/location/:id` and `/api/search` bounded**: Always `LIMIT` practitioners and network plans in `/api/location/:id` (large campuses can have 3,000+ clinicians / 10,000+ plan join rows), require `>= 3` chars for single-token FTS5 prefix queries in `/api/search`, fold diacritics (`NFD`) when matching `matched_practitioners`, and keep `functions/_middleware.ts` as the JSON `500` (`no-store`) error boundary.
+
+### Ingest, Manifest & Geocoding
+- **HTML manifest discovery traps**: CMS HTML pages include `<link rel="manifest" href="/manifest.json">` (PWA manifest). Strip `<link rel="manifest">` before searching for data manifests, match longer resource names (`08-OrganizationAffiliation`, `07-PractitionerRole`) before shorter prefixes, keep `list[ReleaseFile]` per resource for sharded releases, and `html.unescape()` + strip query strings from presigned download URLs.
+- **Never poison `geocode_cache.parquet` on transient Census errors**: Only persist confirmed Census matches, confirmed Census no-matches, or PO Boxes/missing streets. When the US Census Batch Geocoder fails transiently (HTTP 5xx/timeout), use ZCTA centroids in-memory for the current run only so the next run retries Census.
+- **Docker build & `wrangler.toml`**: `ingest/Dockerfile` deploys Cloudflare Pages via `wrangler pages deploy` from `/app`—keep `COPY functions/ ./functions/`, `COPY wrangler.toml ./wrangler.toml`, `npm --prefix web ci`, pinned `wrangler@4.14.0`, and `build_zcta.py --download --strict`. Never leave `wrangler.toml` mutated in place after deploy (`pages_deploy.py` restores it in a `finally` block).
+
+### Frontend SPA & MapLibre GL JS
+- **Unwrapped longitudes & animation events**: MapLibre's `getBounds()` and `getCenter()` return unwrapped longitudes when panning past `±180°`—always wrap them into `[-180, 180]`. Pass `{ programmatic: true }` via MapLibre's `eventData` parameter rather than a mutable boolean flag (interrupted animations emit `moveend` synchronously inside `flyTo()`).
+- **URL param & startup fault tolerance**: `Number("") === 0` (Null Island) and out-of-range `lat` crashes `new maplibregl.Map(...)`—always validate and clamp numeric URL params (`urlState.ts`), and catch per-file JSON errors inside `ReferenceDataStore.loadAll()` so a missing static file never bricks `bootstrap()`.
+- **OpenFreeMap attribution & overlay layout**: `https://tiles.openfreemap.org/styles/liberty` embeds OpenFreeMap + OpenStreetMap attribution in its style JSON—do not duplicate `customAttribution`. Keep desktop `.facility-drawer` `bottom >= 38px` and `.map-floating-top` at `top: 56px; left: 14px;`; on mobile (`<= 900px`), use `100dvh`, scrollable `.sidebar`, and `position: fixed` full-screen `.facility-drawer`.
+- **npm 12+ install scripts**: Platform binaries (`@esbuild/*`, `@cloudflare/workerd-*`) install via `optionalDependencies`; if an environment blocks postinstall scripts and fails to find a binary, approve `esbuild` and `workerd` explicitly.
 
 ---
 
@@ -37,12 +51,12 @@ High-signal architecture invariants, verified pitfalls, and fast verification co
 Run these before committing any change:
 
 ```bash
-# 1. Reference data + local D1 migration + sample ingest
+# 1. Reference data + local D1 migrations + sample ingest
 npm run refdata
 npm run db:migrate:local
 npm run ingest:sample
 
-# 2. Typecheck Functions + SPA, build Vite bundle, run Python pipeline + query-plan tests
+# 2. Typecheck Functions + SPA, build Vite bundle, run Python pipeline + unit tests
 npm run typecheck
 npm run build:web
 python3 -m pytest ingest/tests/test_pipeline.py -v
@@ -53,7 +67,8 @@ python3 -m pytest ingest/tests/test_pipeline.py -v
 | Task | Files to touch |
 | --- | --- |
 | Add a layperson term or NUCC specialty | `scripts/specialty_thesaurus.yaml` -> run `python3 scripts/build_thesaurus.py` |
-| Change D1 schema or indexes | `migrations/0001_init.sql` (or new `0002_*.sql`), `ingest/transform.py`, `ingest/diff_and_sync.py` |
-| Modify API filtering / caching | `functions/api/*.ts`, `functions/_lib/cache.ts`, `functions/_lib/geo.ts` |
-| Change map styling / clustering / drawer | `web/src/components/mapView.ts`, `web/src/components/facilityDrawer.ts`, `web/src/style.css` |
+| Change D1 schema or indexes | `migrations/0001_init.sql` (or new `0003_*.sql`), `ingest/transform.py`, `ingest/diff_and_sync.py` |
+| Modify API filtering / caching / error handling | `functions/api/*.ts`, `functions/_middleware.ts`, `functions/_lib/cache.ts`, `functions/_lib/geo.ts` |
+| Change map styling / clustering / drawer / a11y | `web/src/components/mapView.ts`, `web/src/components/facilityDrawer.ts`, `web/src/main.ts`, `web/src/style.css` |
 | Update social preview card / favicons | `web/public/og-preview.png`, `web/public/favicon.svg`, `web/index.html` |
+| Update Cloud Build / Cloud Run Job image | `cloudbuild.yaml`, `ingest/Dockerfile`, `README.md` |
