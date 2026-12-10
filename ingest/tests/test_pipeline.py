@@ -394,3 +394,55 @@ def test_incomplete_manifest_rejected_before_transform(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="02-Location"):
         run_transform(partial_manifest, cfg, store, tmp_path / "snap")
 
+
+def test_stale_snapshot_mismatch_falls_back_to_reconciliation(tmp_path: Path, monkeypatch) -> None:
+    """If D1 holds release B while persisted snapshot still has release A, release C reconciles against D1."""
+    import ingest.main as main_mod
+    from ingest.sample_data import generate_sample_release
+
+    state_dir = tmp_path / "state"
+    work_dir = tmp_path / "work"
+    db_path = tmp_path / "drift_test.sqlite"
+    _init_sqlite_from_migration(db_path)
+
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(work_dir))
+
+    # Release A completes cleanly
+    args_a = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-01"])
+    assert run_pipeline(args_a) == 0
+
+    # Simulate D1 advancing to release B (with an extra phantom row in D1) while state files still point to A
+    con = sqlite3.connect(str(db_path))
+    try:
+        with con:
+            con.execute("INSERT INTO organizations (id, name, type) VALUES ('org-phantom-b', 'Phantom B Clinic', 'prov');")
+            con.execute(
+                "INSERT INTO locations (id, fhir_id, name, address, city, state, zip, phone, lat, lon, org_id) "
+                "VALUES (999999999, 'loc-phantom-b', 'Phantom B Location', '1 Main St', 'Boston', 'MA', '02114', '', 42.36, -71.06, 'org-phantom-b');"
+            )
+            con.execute("INSERT INTO locations_rtree (id, min_lat, max_lat, min_lon, max_lon) VALUES (999999999, 42.36, 42.36, -71.06, -71.06);")
+            con.execute(
+                "INSERT INTO name_fts (rowid, location_id, org_name, location_name, practitioner_names, city, state, zip) "
+                "VALUES (999999999, 999999999, 'Phantom B Clinic', 'Phantom B Location', '', 'Boston', 'MA', '02114');"
+            )
+            con.execute("UPDATE release_meta SET release_date='2026-12-05', manifest_hash='hash-release-b', pages_deployed_hash='' WHERE id = 1;")
+    finally:
+        con.close()
+
+    # Release C arrives: snapshot hash (A) != D1 hash (B), so main.py must reconcile against D1 and purge Phantom B!
+    args_c = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-09"])
+    monkeypatch.setattr(main_mod, "generate_sample_release", generate_sample_release)
+    assert run_pipeline(args_c) == 0
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM locations WHERE id = 999999999").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM locations_rtree WHERE id = 999999999").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM name_fts WHERE rowid = 999999999").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM organizations WHERE id = 'org-phantom-b'").fetchone()[0] == 0
+        assert con.execute("SELECT release_date FROM release_meta WHERE id = 1").fetchone() == ("2026-12-09",)
+    finally:
+        con.close()
+
+

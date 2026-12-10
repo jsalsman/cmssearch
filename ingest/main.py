@@ -158,13 +158,31 @@ def run_pipeline(args: argparse.Namespace) -> int:
         )
         return 0
 
-    # 4. Download prior Parquet snapshot (if any) for DuckDB diffing
+    # 4. Download prior Parquet snapshot ONLY if its manifest hash matches what is currently in D1
+    #    (prevents stale-snapshot diffs when an earlier release synced D1 but failed Pages deploy,
+    #    or when D1 and GCS drifted — falling back cleanly to full D1 PK reconciliation instead).
     prev_snapshot_dir = config.work_dir / "prev_snapshot"
     if prev_snapshot_dir.exists():
         shutil.rmtree(prev_snapshot_dir)
-    prev_files = store.download_directory("snapshots/latest", prev_snapshot_dir)
-    has_prev_snapshot = len(prev_files) > 0
-    logger.info("Prior snapshot files loaded: %d", len(prev_files))
+
+    d1_manifest_state = store.read_json("state/d1_manifest.json") or store.read_json("state/last_manifest.json")
+    snapshot_hash = str(d1_manifest_state.get("manifest_hash") or "") if d1_manifest_state else ""
+    d1_hash = str(d1_meta.get("manifest_hash") or "") if d1_meta else ""
+
+    has_prev_snapshot = False
+    if d1_hash and snapshot_hash == d1_hash:
+        prev_files = store.download_directory("snapshots/latest", prev_snapshot_dir)
+        has_prev_snapshot = len(prev_files) > 0
+        logger.info("Prior snapshot files loaded (verified match with D1 %s): %d", d1_hash[:12], len(prev_files))
+    elif d1_hash:
+        logger.info(
+            "Prior snapshot hash (%s) does not match D1 manifest_hash (%s); "
+            "falling back to full D1 reconciliation.",
+            snapshot_hash[:12] or "none",
+            d1_hash[:12],
+        )
+    else:
+        logger.info("No existing D1 release_meta found; running initial load.")
 
     # 5. Stream-decompress .ndjson.zst -> DuckDB -> geocode -> write new Parquet snapshot + plans.json
     new_snapshot_dir = config.work_dir / "new_snapshot"
@@ -193,6 +211,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
             manifest=manifest,
             config=config,
         )
+        # Persist the D1-synchronized snapshot immediately so a subsequent release can diff
+        # accurately against D1 even if the Pages deployment step below fails transiently.
+        safe_date = manifest.release_date.replace("/", "-")
+        store.upload_directory(new_snapshot_dir, f"snapshots/{safe_date}")
+        store.upload_directory(new_snapshot_dir, "snapshots/latest")
+        store.write_json("state/d1_manifest.json", manifest.to_state_dict())
 
     # 7. Publish refreshed static SPA + Pages Functions (including updated plans.json) to Cloudflare Pages
     pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
@@ -201,10 +225,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     if not pages_summary.get("skipped", False):
         mark_pages_deployed_in_d1(manifest=manifest, config=config)
 
-    # 9. Persist new Parquet snapshot & manifest state to GCS / local state ONLY after D1 + Pages succeed
-    safe_date = manifest.release_date.replace("/", "-")
-    store.upload_directory(new_snapshot_dir, f"snapshots/{safe_date}")
-    store.upload_directory(new_snapshot_dir, "snapshots/latest")
+    # 9. Record full end-to-end completion state after both D1 and Pages succeed
     store.write_json("state/last_manifest.json", manifest.to_state_dict())
 
     report = {
