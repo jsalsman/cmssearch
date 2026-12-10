@@ -1,5 +1,6 @@
 # Google Cloud Build configuration to build ingest/Dockerfile from repository root.
 # Usage:
+#   gcloud builds submit --config=cloudbuild.yaml .
 #   gcloud builds submit --config=cloudbuild.yaml --substitutions=_IMAGE_URI="${IMAGE_URI}" .
 
 steps:
@@ -17,3 +18,8 @@ images:
 
 substitutions:
   _IMAGE_URI: "us-central1-docker.pkg.dev/${PROJECT_ID}/cmssearch/ingest:latest"
+
+# Required so the _IMAGE_URI default above expands ${PROJECT_ID}; without it Cloud Build rejects the
+# literal "${PROJECT_ID}" as an invalid image name when no _IMAGE_URI substitution is passed.
+options:
+  dynamic_substitutions: true
