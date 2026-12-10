@@ -1,0 +1,289 @@
+import { fetchLocationDetail } from "../api";
+import type { LocationDetailResponse, PractitionerSummary } from "../types";
+
+export class FacilityDrawer {
+  private drawerEl: HTMLElement;
+  private titleEl: HTMLElement;
+  private orgEl: HTMLElement;
+  private badgeEl: HTMLElement;
+  private bodyEl: HTMLElement;
+  private closeBtn: HTMLButtonElement;
+  private abortController: AbortController | null = null;
+  private currentDetail: LocationDetailResponse | null = null;
+  private onCloseCb: () => void;
+
+  constructor(onClose: () => void) {
+    this.onCloseCb = onClose;
+    this.drawerEl = document.getElementById("facility-drawer") as HTMLElement;
+    this.titleEl = document.getElementById("drawer-title") as HTMLElement;
+    this.orgEl = document.getElementById("drawer-org") as HTMLElement;
+    this.badgeEl = document.getElementById("drawer-type-badge") as HTMLElement;
+    this.bodyEl = document.getElementById("drawer-body") as HTMLElement;
+    this.closeBtn = document.getElementById("drawer-close-btn") as HTMLButtonElement;
+
+    this.closeBtn.addEventListener("click", () => this.close());
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !this.drawerEl.classList.contains("hidden")) {
+        this.close();
+      }
+    });
+  }
+
+  public async open(locationId: number): Promise<void> {
+    if (this.abortController) {
+      this.abortController.abort();
+    }
+    this.abortController = new AbortController();
+
+    this.drawerEl.classList.remove("hidden");
+    this.drawerEl.setAttribute("aria-hidden", "false");
+    this.titleEl.textContent = "Loading facility...";
+    this.orgEl.textContent = "";
+    this.badgeEl.textContent = "";
+    this.badgeEl.className = "badge";
+    this.bodyEl.innerHTML = '<div class="drawer-loading">Fetching CMS directory details...</div>';
+
+    try {
+      const detail = await fetchLocationDetail(locationId, this.abortController.signal);
+      this.currentDetail = detail;
+      this.render(detail);
+    } catch (err) {
+      if ((err as Error).name === "AbortError") return;
+      this.titleEl.textContent = "Facility unavailable";
+      this.bodyEl.innerHTML = `<p class="drawer-error">Could not load facility details. Please try again.</p>`;
+    }
+  }
+
+  public close(): void {
+    if (this.abortController) {
+      this.abortController.abort();
+      this.abortController = null;
+    }
+    this.currentDetail = null;
+    this.drawerEl.classList.add("hidden");
+    this.drawerEl.setAttribute("aria-hidden", "true");
+    this.onCloseCb();
+  }
+
+  private render(detail: LocationDetailResponse): void {
+    const { location, organization, specialties, networks, practitioners } = detail;
+
+    this.titleEl.textContent = location.name;
+    this.orgEl.textContent =
+      organization && organization.name !== location.name ? organization.name : "";
+    this.badgeEl.textContent =
+      location.provider_type === "individual" ? "Individual Practice" : "Hospital / Clinic";
+    this.badgeEl.className = `badge ${
+      location.provider_type === "individual" ? "badge-ind" : "badge-org"
+    }`;
+
+    this.bodyEl.innerHTML = "";
+
+    // 1. Contact & Address Card
+    const infoCard = document.createElement("div");
+    infoCard.className = "drawer-section info-grid";
+
+    const fullAddress = [
+      location.address,
+      [location.city, location.state, location.zip].filter(Boolean).join(", "),
+    ]
+      .filter(Boolean)
+      .join(", ");
+
+    const mapsHref = `https://www.openstreetmap.org/?mlat=${location.lat}&mlon=${location.lon}#map=16/${location.lat}/${location.lon}`;
+
+    infoCard.innerHTML = `
+      <div class="info-row">
+        <span class="info-label">Address</span>
+        <span class="info-value">${escapeHtml(fullAddress || "Address not listed")}
+          <a class="inline-map-link" href="${mapsHref}" target="_blank" rel="noopener noreferrer">Open in OSM</a>
+        </span>
+      </div>
+      <div class="info-row">
+        <span class="info-label">Phone</span>
+        <span class="info-value">${
+          location.phone
+            ? `<a href="tel:${escapeHtml(location.phone.replace(/[^\d+]/g, ""))}">${escapeHtml(location.phone)}</a>`
+            : "Not listed"
+        }</span>
+      </div>
+      <div class="info-row">
+        <span class="info-label">New Patients</span>
+        <span class="info-value">
+          <span class="status-pill ${location.accepting_new_patients ? "status-yes" : "status-unknown"}">
+            ${location.accepting_new_patients ? "Accepting new patients" : "Call to confirm availability"}
+          </span>
+        </span>
+      </div>
+    `;
+    this.bodyEl.appendChild(infoCard);
+
+    // 2. Specialties at this location
+    if (specialties.length > 0) {
+      const specSec = document.createElement("div");
+      specSec.className = "drawer-section";
+      specSec.innerHTML = `
+        <h3>Specialties &amp; Services</h3>
+        <div class="tag-list">
+          ${specialties
+            .map(
+              (s) =>
+                `<span class="tag" title="NUCC ${escapeHtml(s.nucc_code)}">${escapeHtml(s.display_name)}</span>`,
+            )
+            .join("")}
+        </div>
+      `;
+      this.bodyEl.appendChild(specSec);
+    }
+
+    // 3. Listed Networks & Plans
+    const netSec = document.createElement("div");
+    netSec.className = "drawer-section";
+    netSec.innerHTML = `
+      <h3>Listed Insurance Networks (${networks.length})</h3>
+      <p class="drawer-disclaimer">
+        CMS NPD preview network data is partial. Confirm in-network coverage with the facility or insurer before your visit.
+      </p>
+    `;
+    if (networks.length === 0) {
+      const emptyNet = document.createElement("p");
+      emptyNet.className = "muted-note";
+      emptyNet.textContent = "No network affiliations reported in the current CMS NPD preview file.";
+      netSec.appendChild(emptyNet);
+    } else {
+      const netList = document.createElement("ul");
+      netList.className = "network-list";
+      for (const net of networks) {
+        const li = document.createElement("li");
+        li.className = "network-item";
+        const plansHtml =
+          net.plans.length > 0
+            ? `<div class="network-plans">${net.plans
+                .map((p) => `<span class="plan-pill">${escapeHtml(p.name)}</span>`)
+                .join("")}</div>`
+            : "";
+        li.innerHTML = `
+          <div class="network-title">${escapeHtml(net.name)}</div>
+          ${net.payer_name ? `<div class="network-payer">${escapeHtml(net.payer_name)}</div>` : ""}
+          ${plansHtml}
+        `;
+        netList.appendChild(li);
+      }
+      netSec.appendChild(netList);
+    }
+    this.bodyEl.appendChild(netSec);
+
+    // 4. Filterable Practitioners Roster
+    const pracSec = document.createElement("div");
+    pracSec.className = "drawer-section";
+    pracSec.innerHTML = `
+      <div class="roster-header">
+        <h3>Practitioners at this Location (${practitioners.length})</h3>
+      </div>
+    `;
+
+    if (practitioners.length === 0) {
+      const none = document.createElement("p");
+      none.className = "muted-note";
+      none.textContent = "No individual practitioners listed at this facility.";
+      pracSec.appendChild(none);
+    } else {
+      const controls = document.createElement("div");
+      controls.className = "roster-controls";
+      controls.innerHTML = `
+        <input id="drawer-prac-filter" type="search" placeholder="Filter by clinician name, specialty, or language..." />
+        <label class="roster-accept-toggle">
+          <input id="drawer-prac-accepting" type="checkbox" />
+          <span>Accepting only</span>
+        </label>
+      `;
+      pracSec.appendChild(controls);
+
+      const listEl = document.createElement("ul");
+      listEl.className = "practitioner-list";
+      pracSec.appendChild(listEl);
+
+      const filterInput = controls.querySelector("#drawer-prac-filter") as HTMLInputElement;
+      const acceptCheck = controls.querySelector("#drawer-prac-accepting") as HTMLInputElement;
+
+      const renderRoster = () => {
+        const q = filterInput.value.trim().toLowerCase();
+        const acceptOnly = acceptCheck.checked;
+        const filtered = practitioners.filter((p) => {
+          if (acceptOnly && !p.accepting_new_patients) return false;
+          if (!q) return true;
+          const hay = [
+            p.name,
+            p.credentials,
+            p.npi,
+            ...p.specialties,
+            ...p.languages,
+          ]
+            .join(" ")
+            .toLowerCase();
+          return hay.includes(q);
+        });
+        this.renderPractitionerItems(listEl, filtered);
+      };
+
+      filterInput.addEventListener("input", renderRoster);
+      acceptCheck.addEventListener("change", renderRoster);
+      renderRoster();
+    }
+
+    this.bodyEl.appendChild(pracSec);
+  }
+
+  private renderPractitionerItems(container: HTMLElement, list: PractitionerSummary[]): void {
+    container.innerHTML = "";
+    if (list.length === 0) {
+      container.innerHTML = `<li class="muted-note">No matching practitioners at this location.</li>`;
+      return;
+    }
+
+    for (const p of list) {
+      const li = document.createElement("li");
+      li.className = "prac-card";
+      const displayName = p.credentials ? `${p.name}, ${p.credentials}` : p.name;
+      const metaParts = [
+        p.npi ? `NPI ${p.npi}` : "",
+        p.languages.length > 0 ? p.languages.join(", ") : "",
+      ].filter(Boolean);
+
+      li.innerHTML = `
+        <div class="prac-top">
+          <strong>${escapeHtml(displayName)}</strong>
+          ${
+            p.accepting_new_patients
+              ? '<span class="status-pill status-yes">Accepting</span>'
+              : '<span class="status-pill status-unknown">Confirm</span>'
+          }
+        </div>
+        ${
+          p.specialties.length > 0
+            ? `<div class="prac-specs">${escapeHtml(p.specialties.join(" · "))}</div>`
+            : ""
+        }
+        ${
+          metaParts.length > 0
+            ? `<div class="prac-meta">${escapeHtml(metaParts.join(" · "))}</div>`
+            : ""
+        }
+      `;
+      container.appendChild(li);
+    }
+  }
+
+  public getCurrentDetail(): LocationDetailResponse | null {
+    return this.currentDetail;
+  }
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}

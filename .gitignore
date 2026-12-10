@@ -1,0 +1,16 @@
+node_modules/
+web/node_modules/
+web/dist/
+.wrangler/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+*.duckdb
+*.duckdb.wal
+ingest/.local_state/
+ingest/.sample_work/
+.env
+.env.local
+.dev.vars

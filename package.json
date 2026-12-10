@@ -1,0 +1,24 @@
+{
+  "name": "cmssearch",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Find a Doctor / Hospital web application backed by the CMS National Provider Directory (NPD)",
+  "scripts": {
+    "build:web": "npm --prefix web run build",
+    "build": "npm run build:web",
+    "dev:web": "npm --prefix web run dev",
+    "dev:pages": "wrangler pages dev web/dist --port 8788",
+    "db:migrate:local": "wrangler d1 migrations apply cmssearch --local",
+    "db:migrate:remote": "wrangler d1 migrations apply cmssearch --remote",
+    "typecheck:functions": "tsc -p functions/tsconfig.json --noEmit",
+    "typecheck:web": "npm --prefix web run typecheck",
+    "typecheck": "npm run typecheck:functions && npm run typecheck:web",
+    "refdata": "python3 scripts/build_zcta.py && python3 scripts/build_thesaurus.py",
+    "ingest:sample": "python3 -m ingest.main --sample --skip-pages-deploy --local-d1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20251101.0",
+    "typescript": "^5.7.2",
+    "wrangler": "^4.14.0"
+  }
+}

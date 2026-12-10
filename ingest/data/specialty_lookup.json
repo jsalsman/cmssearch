@@ -1,0 +1,230 @@
+{
+  "101YM0800X": {
+    "display_name": "Mental Health Counselor",
+    "id": 23
+  },
+  "103T00000X": {
+    "display_name": "Psychologist",
+    "id": 21
+  },
+  "1041C0700X": {
+    "display_name": "Clinical Social Worker",
+    "id": 22
+  },
+  "111N00000X": {
+    "display_name": "Chiropractic",
+    "id": 51
+  },
+  "122300000X": {
+    "display_name": "General Practice Dentistry",
+    "id": 24
+  },
+  "1223P0221X": {
+    "display_name": "Pediatric Dentistry",
+    "id": 27
+  },
+  "1223S0112X": {
+    "display_name": "Oral & Maxillofacial Surgery",
+    "id": 26
+  },
+  "1223X0400X": {
+    "display_name": "Orthodontics & Dentofacial Orthopedics",
+    "id": 25
+  },
+  "152W00000X": {
+    "display_name": "Optometry",
+    "id": 6
+  },
+  "176B00000X": {
+    "display_name": "Midwife",
+    "id": 15
+  },
+  "207K00000X": {
+    "display_name": "Allergy & Immunology",
+    "id": 40
+  },
+  "207N00000X": {
+    "display_name": "Dermatology",
+    "id": 16
+  },
+  "207P00000X": {
+    "display_name": "Emergency Medicine",
+    "id": 42
+  },
+  "207Q00000X": {
+    "display_name": "Family Medicine",
+    "id": 1
+  },
+  "207QG0300X": {
+    "display_name": "Geriatric Medicine",
+    "id": 55
+  },
+  "207R00000X": {
+    "display_name": "Internal Medicine",
+    "id": 2
+  },
+  "207RC0000X": {
+    "display_name": "Cardiovascular Disease",
+    "id": 8
+  },
+  "207RC0001X": {
+    "display_name": "Clinical Cardiac Electrophysiology",
+    "id": 10
+  },
+  "207RE0101X": {
+    "display_name": "Endocrinology, Diabetes & Metabolism",
+    "id": 31
+  },
+  "207RG0100X": {
+    "display_name": "Gastroenterology",
+    "id": 30
+  },
+  "207RH0003X": {
+    "display_name": "Hematology & Oncology",
+    "id": 34
+  },
+  "207RI0011X": {
+    "display_name": "Interventional Cardiology",
+    "id": 9
+  },
+  "207RI0200X": {
+    "display_name": "Infectious Disease",
+    "id": 41
+  },
+  "207RN0300X": {
+    "display_name": "Nephrology",
+    "id": 38
+  },
+  "207RP1001X": {
+    "display_name": "Pulmonary Disease",
+    "id": 32
+  },
+  "207RR0500X": {
+    "display_name": "Rheumatology",
+    "id": 39
+  },
+  "207RX0202X": {
+    "display_name": "Medical Oncology",
+    "id": 33
+  },
+  "207T00000X": {
+    "display_name": "Neurological Surgery",
+    "id": 29
+  },
+  "207V00000X": {
+    "display_name": "Obstetrics & Gynecology",
+    "id": 14
+  },
+  "207W00000X": {
+    "display_name": "Ophthalmology",
+    "id": 7
+  },
+  "207X00000X": {
+    "display_name": "Orthopaedic Surgery",
+    "id": 17
+  },
+  "207XX0005X": {
+    "display_name": "Sports Medicine (Orthopaedic)",
+    "id": 18
+  },
+  "207Y00000X": {
+    "display_name": "Otolaryngology (ENT)",
+    "id": 36
+  },
+  "208000000X": {
+    "display_name": "Pediatrics",
+    "id": 12
+  },
+  "208100000X": {
+    "display_name": "Physical Medicine & Rehabilitation",
+    "id": 50
+  },
+  "208200000X": {
+    "display_name": "Plastic Surgery",
+    "id": 47
+  },
+  "2084N0400X": {
+    "display_name": "Neurology",
+    "id": 28
+  },
+  "2084P0800X": {
+    "display_name": "Psychiatry",
+    "id": 20
+  },
+  "2085R0001X": {
+    "display_name": "Radiation Oncology",
+    "id": 35
+  },
+  "2085R0202X": {
+    "display_name": "Diagnostic Radiology",
+    "id": 52
+  },
+  "208600000X": {
+    "display_name": "General Surgery",
+    "id": 46
+  },
+  "2086S0129X": {
+    "display_name": "Vascular Surgery",
+    "id": 48
+  },
+  "208800000X": {
+    "display_name": "Urology",
+    "id": 37
+  },
+  "208D00000X": {
+    "display_name": "General Practice",
+    "id": 3
+  },
+  "208G00000X": {
+    "display_name": "Thoracic Surgery (Cardiothoracic Vascular)",
+    "id": 11
+  },
+  "208VP0014X": {
+    "display_name": "Interventional Pain Medicine",
+    "id": 56
+  },
+  "213E00000X": {
+    "display_name": "Podiatry",
+    "id": 19
+  },
+  "225100000X": {
+    "display_name": "Physical Therapy",
+    "id": 49
+  },
+  "261QF0400X": {
+    "display_name": "Federally Qualified Health Center (FQHC)",
+    "id": 57
+  },
+  "261QU0200X": {
+    "display_name": "Urgent Care Clinic",
+    "id": 43
+  },
+  "282N00000X": {
+    "display_name": "General Acute Care Hospital",
+    "id": 44
+  },
+  "282NC2000X": {
+    "display_name": "Children's Hospital",
+    "id": 45
+  },
+  "291U00000X": {
+    "display_name": "Clinical Medical Laboratory",
+    "id": 53
+  },
+  "333600000X": {
+    "display_name": "Pharmacy",
+    "id": 54
+  },
+  "363A00000X": {
+    "display_name": "Physician Assistant",
+    "id": 5
+  },
+  "363LF0000X": {
+    "display_name": "Family Nurse Practitioner",
+    "id": 4
+  },
+  "363LP0200X": {
+    "display_name": "Pediatric Nurse Practitioner",
+    "id": 13
+  }
+}
