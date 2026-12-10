@@ -12,6 +12,7 @@ import type { AppFilterState, LocationPin, SearchMatch, ZctaEntry } from "./type
 
 interface ComboboxController<T> {
   render: (items: T[], format: (item: T) => { title: string; subtitle?: string }) => void;
+  renderEmpty: (message: string) => void;
   close: () => void;
   isOpen: () => boolean;
 }
@@ -55,12 +56,23 @@ function createCombobox<T>(
     dropdown.classList.add("hidden");
     input.setAttribute("aria-expanded", "false");
     input.removeAttribute("aria-activedescendant");
+    currentItems = [];
     activeIndex = -1;
+  }
+
+  function renderEmpty(message: string): void {
+    currentItems = [];
+    activeIndex = -1;
+    input.removeAttribute("aria-activedescendant");
+    dropdown.innerHTML = `<div class="dropdown-empty">${escapeHtml(message)}</div>`;
+    dropdown.classList.remove("hidden");
+    input.setAttribute("aria-expanded", "true");
   }
 
   function render(items: T[], format: (item: T) => { title: string; subtitle?: string }): void {
     currentItems = items;
     activeIndex = -1;
+    input.removeAttribute("aria-activedescendant");
     dropdown.innerHTML = "";
     if (items.length === 0) {
       close();
@@ -101,7 +113,7 @@ function createCombobox<T>(
       e.preventDefault();
       setActive(activeIndex <= 0 ? currentItems.length - 1 : activeIndex - 1);
     } else if (e.key === "Escape") {
-      if (open) {
+      if (!dropdown.classList.contains("hidden")) {
         e.preventDefault();
         close();
       }
@@ -126,6 +138,7 @@ function createCombobox<T>(
 
   return {
     render,
+    renderEmpty,
     close,
     isOpen: () => !dropdown.classList.contains("hidden"),
   };
@@ -569,9 +582,7 @@ async function bootstrap(): Promise<void> {
         const res = await fetchNameSearch(q, controller.signal);
         if (controller.signal.aborted || nameAbort !== controller) return;
         if (res.results.length === 0) {
-          nameDropdown.innerHTML = '<div class="dropdown-empty">No matching doctors or hospitals found.</div>';
-          nameDropdown.classList.remove("hidden");
-          nameInput.setAttribute("aria-expanded", "true");
+          nameCombo.renderEmpty("No matching doctors or hospitals found.");
           return;
         }
         nameCombo.render(res.results, (m) => {

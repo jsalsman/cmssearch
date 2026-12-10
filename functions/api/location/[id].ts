@@ -32,12 +32,17 @@ interface SpecialtyRow {
   display_name: string;
 }
 
-interface NetworkPlanRow {
+interface NetworkRow {
   network_id: number;
   network_name: string;
   network_payer: string;
-  plan_id: number | null;
-  plan_name: string | null;
+  total_plan_count: number;
+}
+
+interface NetworkPlanRow {
+  network_id: number;
+  plan_id: number;
+  plan_name: string;
   plan_type: string | null;
 }
 
@@ -53,8 +58,8 @@ interface PractitionerJoinRow {
 }
 
 const MAX_PRACTITIONERS = 200;
+const MAX_NETWORKS = 200;
 const MAX_PLANS_PER_NETWORK = 25;
-const MAX_NETWORK_PLAN_ROWS = 1500;
 
 export const onRequestGet: PagesFunction<Env> = async (context) => {
   const rawId = String(context.params.id ?? "").trim();
@@ -90,7 +95,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
       return jsonResponse({ error: "Location not found." }, meta, { status: 404 });
     }
 
-    const [specRes, netRes, pracRes] = await Promise.all([
+    const [specRes, netsRes, plansRes, pracRes] = await Promise.all([
       db
         .prepare(
           `
@@ -110,19 +115,45 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
             n.id AS network_id,
             n.name AS network_name,
             n.payer_name AS network_payer,
-            ip.id AS plan_id,
-            ip.name AS plan_name,
-            ip.plan_type AS plan_type
+            (SELECT COUNT(*) FROM plan_networks pn WHERE pn.network_id = n.id) AS total_plan_count
           FROM location_networks ln
           JOIN networks n ON n.id = ln.network_id
-          LEFT JOIN plan_networks pn ON pn.network_id = n.id
-          LEFT JOIN insurance_plans ip ON ip.id = pn.plan_id
           WHERE ln.location_id = ?
-          ORDER BY n.payer_name, n.name, ip.name
+          ORDER BY n.payer_name, n.name
           LIMIT ?
           `,
         )
-        .bind(locationId, MAX_NETWORK_PLAN_ROWS)
+        .bind(locationId, MAX_NETWORKS)
+        .all<NetworkRow>(),
+      db
+        .prepare(
+          `
+          WITH loc_nets AS (
+            SELECT n.id AS network_id
+            FROM location_networks ln
+            JOIN networks n ON n.id = ln.network_id
+            WHERE ln.location_id = ?
+            ORDER BY n.payer_name, n.name
+            LIMIT ?
+          ),
+          ranked_plans AS (
+            SELECT
+              ln.network_id,
+              ip.id AS plan_id,
+              ip.name AS plan_name,
+              ip.plan_type AS plan_type,
+              ROW_NUMBER() OVER (PARTITION BY ln.network_id ORDER BY ip.name) AS rn
+            FROM loc_nets ln
+            JOIN plan_networks pn ON pn.network_id = ln.network_id
+            JOIN insurance_plans ip ON ip.id = pn.plan_id
+          )
+          SELECT network_id, plan_id, plan_name, plan_type
+          FROM ranked_plans
+          WHERE rn <= ?
+          ORDER BY network_id, plan_name
+          `,
+        )
+        .bind(locationId, MAX_NETWORKS, MAX_PLANS_PER_NETWORK)
         .all<NetworkPlanRow>(),
       db
         .prepare(
@@ -146,29 +177,25 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
       specialties.map((s) => [s.id, s.display_name]),
     );
 
-    // Group bounded plans under each network
+    // Preserve all affiliated networks with exact total_plan_count and up to MAX_PLANS_PER_NETWORK plans each
     const networkMap = new Map<number, NetworkSummary>();
-    for (const row of netRes.results ?? []) {
-      let net = networkMap.get(row.network_id);
-      if (!net) {
-        net = {
-          id: row.network_id,
-          name: row.network_name,
-          payer_name: row.network_payer,
-          total_plan_count: 0,
-          plans: [],
-        };
-        networkMap.set(row.network_id, net);
-      }
-      if (row.plan_id !== null && row.plan_name !== null) {
-        net.total_plan_count += 1;
-        if (net.plans.length < MAX_PLANS_PER_NETWORK) {
-          net.plans.push({
-            id: row.plan_id,
-            name: row.plan_name,
-            plan_type: row.plan_type ?? "",
-          });
-        }
+    for (const row of netsRes.results ?? []) {
+      networkMap.set(row.network_id, {
+        id: row.network_id,
+        name: row.network_name,
+        payer_name: row.network_payer,
+        total_plan_count: Number(row.total_plan_count ?? 0),
+        plans: [],
+      });
+    }
+    for (const row of plansRes.results ?? []) {
+      const net = networkMap.get(row.network_id);
+      if (net) {
+        net.plans.push({
+          id: row.plan_id,
+          name: row.plan_name,
+          plan_type: row.plan_type ?? "",
+        });
       }
     }
 
