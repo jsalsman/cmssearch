@@ -31,8 +31,9 @@ from ingest.diff_and_sync import (
     mark_pages_deployed_in_d1,
     resolve_or_create_d1_database,
 )
-from ingest.manifest import fetch_cms_manifest, has_release_changed, validate_manifest
+from ingest.manifest import ReleaseManifest, fetch_cms_manifest, has_release_changed, validate_manifest
 from ingest.pages_deploy import deploy_cloudflare_pages
+from ingest.pieces import build_piece_snapshot, piece_manifest_hash
 from ingest.region import resolve_region_scope
 from ingest.sample_data import generate_sample_release
 from ingest.storage import auto_detect_state_store
@@ -95,6 +96,82 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+PENDING_LOAD_PATH = "state/pending_load.json"
+
+
+def _scope_key(config: IngestConfig) -> str:
+    return config.region_scope.scope_key() if config.region_scope.active else ""
+
+
+def _run_pending_piece(pending: dict[str, Any], full_dir: Path, config: IngestConfig, store: Any) -> int:
+    """Sync the next piece of a pieced full load; the last piece completes the release normally."""
+    pieces = int(pending["pieces"])
+    piece = min(int(pending["next_piece"]), pieces - 1)
+    manifest = ReleaseManifest(release_date=pending["release_date"], manifest_hash=pending["manifest_hash"])
+    final = piece == pieces - 1
+    logger.info(
+        "Full D1 load piece %d of %d for release %s (%s)%s",
+        piece + 1,
+        pieces,
+        manifest.release_date,
+        manifest.manifest_hash[:12],
+        " (final: whole snapshot)" if final else "",
+    )
+    if final:
+        sync_dir, sync_manifest = full_dir, manifest
+    else:
+        sync_dir = build_piece_snapshot(full_dir, config.work_dir / "piece_snapshot", piece, pieces)
+        sync_manifest = ReleaseManifest(
+            release_date=manifest.release_date,
+            manifest_hash=piece_manifest_hash(manifest.manifest_hash, piece, pieces),
+        )
+    try:
+        sync_summary = apply_diff_to_d1(
+            new_snapshot_dir=sync_dir, prev_snapshot_dir=None, manifest=sync_manifest, config=config
+        )
+    except D1DailyLimitReached as exc:
+        logger.warning(
+            "Piece %d of %d paused at D1's daily write allowance (%s); the next run resumes it.",
+            piece + 1,
+            pieces,
+            exc,
+        )
+        return 0
+
+    if not final:
+        pending["next_piece"] = piece + 1
+        store.write_json(PENDING_LOAD_PATH, pending)
+        pages_summary: dict[str, Any] = {"skipped": True, "reason": "deployed with piece 1"}
+        if piece == 0:
+            # Publish this release's plans.json / region view now; D1 fills in over the next runs.
+            pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
+        logger.info(
+            "Piece %d of %d synced; %d piece(s) left for the next run(s).\n%s",
+            piece + 1,
+            pieces,
+            pieces - piece - 1,
+            json.dumps({"d1_sync": sync_summary, "pages_deploy": pages_summary}, indent=2, default=str),
+        )
+        return 0
+
+    d1_state = manifest.to_state_dict()
+    d1_state["snapshot_prefix"] = pending["snapshot_prefix"]
+    store.write_json("state/d1_manifest.json", d1_state)
+    store.delete(PENDING_LOAD_PATH)
+    pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
+    if not pages_summary.get("skipped", False):
+        mark_pages_deployed_in_d1(manifest=manifest, config=config)
+    store.write_json("state/last_manifest.json", d1_state)
+    logger.info(
+        "Full D1 load complete (%d pieces) for release %s (%s).\n%s",
+        pieces,
+        manifest.release_date,
+        manifest.manifest_hash[:12],
+        json.dumps({"d1_sync": sync_summary, "pages_deploy": pages_summary}, indent=2, default=str),
+    )
+    return 0
+
+
 def run_pipeline(args: argparse.Namespace) -> int:
     config = IngestConfig.from_env()
     config.sample_mode = bool(args.sample)
@@ -139,6 +216,23 @@ def run_pipeline(args: argparse.Namespace) -> int:
             d1_meta = fetch_remote_d1_release_meta(bootstrap_client)
         finally:
             bootstrap_client.close()
+
+    # 1b. A pieced full load still in progress takes priority over checking CMS for a new release.
+    pending = store.read_json(PENDING_LOAD_PATH)
+    if pending and pending.get("manifest_hash"):
+        if config.force or pending.get("scope_key", "") != _scope_key(config):
+            logger.warning("Discarding pending pieced load (--force or region scope changed).")
+            store.delete(PENDING_LOAD_PATH)
+        else:
+            full_dir = config.work_dir / "new_snapshot"
+            if full_dir.exists():
+                shutil.rmtree(full_dir)
+            files = store.download_directory(str(pending["snapshot_prefix"]), full_dir)
+            if any(p.suffix == ".parquet" for p in files):
+                store.download_file(f"{pending['snapshot_prefix']}/plans.json", config.plans_web_out)
+                return _run_pending_piece(pending, full_dir, config, store)
+            logger.warning("Pending load snapshot %s is missing; starting a new load.", pending["snapshot_prefix"])
+            store.delete(PENDING_LOAD_PATH)
 
     # 2. Manifest discovery / sample generation (strictly validated before any transform or sync)
     if config.sample_mode:
@@ -273,6 +367,23 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 )
             else:
                 logger.info("No existing D1 release_meta found; running initial load.")
+
+            if not has_prev_snapshot and config.initial_load_pieces > 1:
+                # Persist the snapshot (but not d1_manifest.json, which would vouch for D1) so the
+                # remaining pieces resume from it without re-downloading or re-transforming CMS data.
+                store.upload_directory(new_snapshot_dir, immutable_snapshot_prefix)
+                if config.plans_web_out.exists():
+                    store.upload_file(config.plans_web_out, plans_rel_path)
+                pending_state = {
+                    "release_date": manifest.release_date,
+                    "manifest_hash": manifest.manifest_hash,
+                    "snapshot_prefix": immutable_snapshot_prefix,
+                    "scope_key": _scope_key(config),
+                    "pieces": config.initial_load_pieces,
+                    "next_piece": 0,
+                }
+                store.write_json(PENDING_LOAD_PATH, pending_state)
+                return _run_pending_piece(pending_state, new_snapshot_dir, config, store)
 
             try:
                 sync_summary = apply_diff_to_d1(

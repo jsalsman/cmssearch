@@ -58,6 +58,14 @@ class StateStore:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
 
+    def delete(self, rel_path: str) -> None:
+        if self.is_gcs:
+            blob = self._bucket().blob(self._blob_name(rel_path))
+            if blob.exists():
+                blob.delete()
+            return
+        (self.local_dir / rel_path).unlink(missing_ok=True)
+
     def download_file(self, rel_path: str, dest_path: Path) -> bool:
         if not self.exists(rel_path):
             return False

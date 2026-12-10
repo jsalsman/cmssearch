@@ -1002,3 +1002,49 @@ def test_region_scope_rejects_malformed_filters() -> None:
             resolve_region_scope("", bad)
     with pytest.raises(ValueError):
         resolve_region_scope("Santa Clara", "")
+
+
+def test_pieced_initial_load_spans_runs_then_completes(tmp_path: Path, monkeypatch) -> None:
+    """INGEST_INITIAL_LOAD_PIECES=3: three runs load cumulative thirds (each self-consistent), the last
+    one completes the release, and a fourth run sees nothing left to do."""
+    state_dir = tmp_path / "state"
+    db_path = tmp_path / "pieces.sqlite"
+    _init_sqlite_from_migration(db_path)
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setenv("INGEST_INITIAL_LOAD_PIECES", "3")
+    args = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-02"])
+    pending_path = state_dir / "state" / "pending_load.json"
+
+    def counts() -> tuple[int, int, int, str, int]:
+        con = sqlite3.connect(str(db_path))
+        try:
+            return (
+                con.execute("SELECT COUNT(*) FROM locations").fetchone()[0],
+                con.execute("SELECT COUNT(*) FROM locations_rtree").fetchone()[0],
+                con.execute("SELECT COUNT(*) FROM name_fts").fetchone()[0],
+                con.execute("SELECT manifest_hash FROM release_meta WHERE id = 1").fetchone()[0],
+                con.execute("PRAGMA foreign_key_check").fetchall().__len__(),
+            )
+        finally:
+            con.close()
+
+    seen_locations: list[int] = []
+    seen_hash_prefixes: set[str] = set()
+    for run in range(3):
+        assert run_pipeline(args) == 0
+        locs, rtree, fts, mhash, fk_violations = counts()
+        assert locs == rtree == fts and fk_violations == 0
+        seen_locations.append(locs)
+        seen_hash_prefixes.add(mhash[:12])
+        if run < 2:
+            assert json.loads(pending_path.read_text())["next_piece"] == run + 1
+    assert not pending_path.exists()
+    assert seen_locations[0] < seen_locations[1] < seen_locations[2] == 20
+    assert len(seen_hash_prefixes) == 3  # each piece busts the edge cache
+    d1_state = json.loads((state_dir / "state" / "d1_manifest.json").read_text())
+    assert d1_state["manifest_hash"] == counts()[3]
+
+    # Nothing pending and D1 matches the release: the next run is a no-op.
+    assert run_pipeline(args) == 0
+    assert counts()[0] == 20

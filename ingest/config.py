@@ -58,6 +58,9 @@ class IngestConfig:
     # Stop a remote D1 sync cleanly (exit 0, resumable) once D1 reports this many rows written in the
     # run; 0 = unlimited. Set ~90000 on Workers Free (100k rows written/day, index entries included).
     d1_rows_written_budget: int = 0
+    # Split a full load (no trusted prior snapshot) into this many cumulative pieces, one per run;
+    # later runs finish pending pieces before any normal update. 1 = load everything in one run.
+    initial_load_pieces: int = 1
     census_geocoder_enabled: bool = True
     census_batch_size: int = 1000
 
@@ -101,6 +104,7 @@ class IngestConfig:
             d1_max_statement_bytes=int(os.environ.get("D1_MAX_STATEMENT_BYTES", "45000")),
             d1_requests_per_second=float(os.environ.get("D1_REQUESTS_PER_SECOND", "3.5")),
             d1_rows_written_budget=int(os.environ.get("D1_ROWS_WRITTEN_BUDGET", "0") or 0),
+            initial_load_pieces=max(1, int(os.environ.get("INGEST_INITIAL_LOAD_PIECES", "1") or 1)),
             census_geocoder_enabled=os.environ.get("CENSUS_GEOCODER_ENABLED", "true").lower()
             not in ("0", "false", "no"),
             pages_branch=os.environ.get("CLOUDFLARE_PAGES_BRANCH", "main").strip(),
