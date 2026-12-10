@@ -663,8 +663,15 @@ class CloudflareD1Client:
                     time.sleep(backoff)
                     continue
 
-                # Permanent 4xx errors fail immediately without futile retries
-                resp.raise_for_status()
+                # Permanent 4xx errors fail immediately without futile retries; surface
+                # Cloudflare's error body (code + message) and the offending SQL head.
+                if resp.status_code >= 400:
+                    raise httpx.HTTPStatusError(
+                        f"Cloudflare D1 HTTP {resp.status_code}: {resp.text[:2000]} "
+                        f"| SQL: {sql[:300]!r}",
+                        request=resp.request,
+                        response=resp,
+                    )
                 body = resp.json()
                 if not body.get("success", False):
                     raise RuntimeError(f"Cloudflare D1 API error: {body.get('errors')}")
