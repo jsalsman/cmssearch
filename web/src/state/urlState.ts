@@ -39,6 +39,12 @@ function parseBoundedNumber(
   return num;
 }
 
+/** True when the URL pins the map view (lat/lon), so a region default must not override it. */
+export function urlHasViewport(): boolean {
+  const qs = new URLSearchParams(window.location.search);
+  return parseBoundedNumber(qs, "lat", -85, 85) !== null && parseBoundedNumber(qs, "lon", -180, 180) !== null;
+}
+
 export function readStateFromUrl(): AppFilterState {
   const qs = new URLSearchParams(window.location.search);
 

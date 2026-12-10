@@ -209,6 +209,10 @@ def _create_staging_tables(con: duckdb.DuckDBPyConnection) -> None:
             location_fhir_id VARCHAR,
             network_fhir_id VARCHAR
         );
+        CREATE TABLE raw_prac_networks (
+            practitioner_id VARCHAR,
+            network_fhir_id VARCHAR
+        );
         CREATE TABLE raw_org_affiliations (
             participating_org_id VARCHAR,
             location_fhir_id VARCHAR,
@@ -244,6 +248,9 @@ def _ingest_organizations(con: duckdb.DuckDBPyConnection, path: Path, batch_size
                 for c in t.get("coding") or []:
                     if isinstance(c, dict) and c.get("code"):
                         codes.append(str(c["code"]).strip().lower())
+                # CMS NPD types its 2,000+ insurance networks as {"text": "ntwk"} with no coding
+                if not t.get("coding") and t.get("text"):
+                    codes.append(str(t["text"]).strip().lower())
         profiles = [str(p).lower() for p in (rec.get("meta") or {}).get("profile") or []]
         is_network = ("ntwk" in codes) or ("network" in codes) or any("ndh-network" in p for p in profiles)
         org_type = codes[0] if codes else "prov"
@@ -265,7 +272,12 @@ def _ingest_organizations(con: duckdb.DuckDBPyConnection, path: Path, batch_size
     return count
 
 
-def _ingest_locations(con: duckdb.DuckDBPyConnection, path: Path, batch_size: int = 50000) -> int:
+def _ingest_locations(
+    con: duckdb.DuckDBPyConnection,
+    path: Path,
+    batch_size: int = 50000,
+    zip5_scope: frozenset[str] | None = None,
+) -> int:
     schema = pa.schema(
         [
             ("fhir_id", pa.string()),
@@ -299,6 +311,8 @@ def _ingest_locations(con: duckdb.DuckDBPyConnection, path: Path, batch_size: in
         state = str(addr.get("state") or "").strip().upper()[:2]
         raw_zip = str(addr.get("postalCode") or "").strip()
         zip5 = normalize_zip5(raw_zip)
+        if zip5_scope is not None and zip5 not in zip5_scope:
+            continue
 
         phone = ""
         for tc in rec.get("telecom") or []:
@@ -553,6 +567,13 @@ def _ingest_practitioner_roles(con: duckdb.DuckDBPyConnection, path: Path, batch
     role_buf: list[dict[str, Any]] = []
     spec_buf: list[dict[str, Any]] = []
     net_buf: list[dict[str, Any]] = []
+    prac_net_buf: list[dict[str, Any]] = []
+    prac_net_schema = pa.schema(
+        [
+            ("practitioner_id", pa.string()),
+            ("network_fhir_id", pa.string()),
+        ]
+    )
     count = 0
 
     for rec in stream_ndjson_zst(path):
@@ -561,12 +582,20 @@ def _ingest_practitioner_roles(con: duckdb.DuckDBPyConnection, path: Path, batch
         prac_id = _ref_id(rec.get("practitioner"))
         org_id = _ref_id(rec.get("organization"))
         loc_ids = [_ref_id(loc) for loc in (rec.get("location") or []) if _ref_id(loc)]
+        net_ids = _extract_network_refs(rec)
+        if prac_id and net_ids and not loc_ids:
+            # CMS NPD publishes network participation as separate practitioner+network roles with no
+            # location; rolled up later to every location where the practitioner practices.
+            for nid in net_ids:
+                prac_net_buf.append({"practitioner_id": prac_id, "network_fhir_id": nid})
+            if len(prac_net_buf) >= batch_size:
+                _flush_arrow(con, "raw_prac_networks", prac_net_buf, prac_net_schema)
+            continue
         if not prac_id or not loc_ids:
             continue
 
         accepting = _extract_accepting_new_patients(rec)
         nucc_codes = _extract_nucc_codes(rec.get("specialty")) + _extract_nucc_codes(rec.get("code"))
-        net_ids = _extract_network_refs(rec)
 
         for lid in loc_ids:
             role_buf.append(
@@ -598,6 +627,7 @@ def _ingest_practitioner_roles(con: duckdb.DuckDBPyConnection, path: Path, batch
     _flush_arrow(con, "raw_roles", role_buf, role_schema)
     _flush_arrow(con, "raw_role_specialties", spec_buf, spec_schema)
     _flush_arrow(con, "raw_role_networks", net_buf, net_schema)
+    _flush_arrow(con, "raw_prac_networks", prac_net_buf, prac_net_schema)
     return count
 
 
@@ -696,9 +726,15 @@ def run_transform(
         # Stream each required .ndjson.zst release file (supporting multi-file shards)
         # Immediately unlink downloaded remote .zst files after ingest to keep Cloud Run /tmp tmpfs tiny.
         ingest_counts: dict[str, int] = {}
+        scope = config.region_scope
+        zip5_scope = scope.zip5s if scope is not None and scope.active else None
+
+        def _ingest_scoped_locations(c: duckdb.DuckDBPyConnection, p: Path) -> int:
+            return _ingest_locations(c, p, zip5_scope=zip5_scope)
+
         handlers = [
             ("01-Organization", _ingest_organizations),
-            ("02-Location", _ingest_locations),
+            ("02-Location", _ingest_scoped_locations),
             ("04-HealthcareService", _ingest_healthcare_services),
             ("05-InsurancePlan", _ingest_insurance_plans),
             ("06-Practitioner", _ingest_practitioners),
@@ -756,12 +792,21 @@ def run_transform(
         # Networks (Organizations of type 'ntwk' with payer name resolved via partOf)
         raw_nets = con.execute(
             """
+            WITH plan_payers AS (
+                -- CMS network orgs carry no partOf; fall back to the owner of a plan that lists the network
+                SELECT rpn.network_fhir_id, MIN(o.name) AS payer_name
+                FROM raw_plan_networks rpn
+                JOIN raw_insurance_plans ip ON ip.plan_int_id = rpn.plan_int_id
+                JOIN dedup_orgs o ON o.id = ip.owned_by_org_id
+                GROUP BY rpn.network_fhir_id
+            )
             SELECT
                 n.id AS fhir_id,
                 n.name AS name,
-                COALESCE(p.name, '') AS payer_name
+                COALESCE(p.name, pp.payer_name, '') AS payer_name
             FROM dedup_orgs n
             LEFT JOIN dedup_orgs p ON p.id = n.part_of_id
+            LEFT JOIN plan_payers pp ON pp.network_fhir_id = n.id
             WHERE n.is_network
             ORDER BY n.id;
             """
@@ -971,6 +1016,12 @@ def run_transform(
                 JOIN valid_locations l ON l.fhir_id = rn.location_fhir_id
                 JOIN networks n ON n.fhir_id = rn.network_fhir_id
                 UNION ALL
+                -- From practitioner-level network roles (no location) via where the practitioner practices
+                SELECT lp.location_id, n.id AS network_id
+                FROM raw_prac_networks pn
+                JOIN location_practitioners lp ON lp.practitioner_id = pn.practitioner_id
+                JOIN networks n ON n.fhir_id = pn.network_fhir_id
+                UNION ALL
                 -- From OrganizationAffiliation with explicit location
                 SELECT l.id AS location_id, n.id AS network_id
                 FROM raw_org_affiliations oa
@@ -986,6 +1037,7 @@ def run_transform(
                 WHERE oa.location_fhir_id = ''
             );
             DROP TABLE raw_role_networks;
+            DROP TABLE raw_prac_networks;
             DROP TABLE raw_org_affiliations;
             """
         )
@@ -1039,6 +1091,24 @@ def run_transform(
             DROP TABLE valid_locations;
             """
         )
+
+        if zip5_scope is not None:
+            # Region-scoped ingest: keep only reference rows reachable from in-scope locations, so the D1
+            # write volume scales with the region instead of the nation (7.6M practitioners, 2M orgs).
+            con.execute(
+                """
+                DELETE FROM practitioners
+                WHERE id NOT IN (SELECT DISTINCT practitioner_id FROM location_practitioners);
+                DELETE FROM organizations
+                WHERE id NOT IN (SELECT DISTINCT org_id FROM locations WHERE org_id IS NOT NULL);
+                DELETE FROM networks
+                WHERE id NOT IN (SELECT DISTINCT network_id FROM location_networks);
+                DELETE FROM plan_networks
+                WHERE network_id NOT IN (SELECT id FROM networks);
+                DELETE FROM insurance_plans
+                WHERE id NOT IN (SELECT DISTINCT plan_id FROM plan_networks);
+                """
+            )
 
         # Pre-aggregated FTS5 source table (1 row per location; practitioner_names capped at 8,000 chars
         # so no single hospital row can ever breach Cloudflare D1's hard 100 KB SQL statement limit).
@@ -1112,7 +1182,7 @@ def run_transform(
             """
         ).fetchall()
 
-        plans_bundle = {
+        plans_bundle: dict[str, Any] = {
             "version": 1,
             "release_date": manifest.release_date,
             "plans": [
@@ -1134,6 +1204,17 @@ def run_transform(
                 for r in networks_rows
             ],
         }
+
+        if zip5_scope is not None:
+            # Tell the SPA where the data is, so the map opens on the region instead of the default view.
+            center = con.execute("SELECT MEDIAN(lat), MEDIAN(lon), COUNT(*) FROM locations").fetchone()
+            if center and center[2]:
+                plans_bundle["region"] = {
+                    "label": scope.label if scope is not None else "",
+                    "lat": round(float(center[0]), 5),
+                    "lon": round(float(center[1]), 5),
+                    "zoom": 11,
+                }
 
         config.plans_web_out.parent.mkdir(parents=True, exist_ok=True)
         config.plans_web_out.write_text(

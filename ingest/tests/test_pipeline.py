@@ -739,3 +739,349 @@ def test_fetch_cms_manifest_from_spa_runtime_config(monkeypatch) -> None:
     # A size change in any file must change the manifest hash (no per-file dates or checksums in this shape)
     files["02-Location.ndjson"]["compressed_bytes"] += 1
     assert man.fetch_cms_manifest("https://directory.cms.gov/downloads").manifest_hash != m.manifest_hash
+
+
+def test_region_scope_parses_dominant_county_and_filters_transform(tmp_path: Path) -> None:
+    """A ZIP/county scope keeps only in-scope locations and prunes national reference rows to what they use."""
+    from ingest.config import IngestConfig
+    from ingest.region import RegionScope, parse_county_zip5s
+    from ingest.sample_data import generate_sample_release
+    from ingest.storage import StateStore
+    from ingest.transform import run_transform
+
+    rel = (
+        "OID_ZCTA5_20|GEOID_ZCTA5_20|NAMELSAD_ZCTA5_20|GEOID_COUNTY_20|NAMELSAD_COUNTY_20|AREALAND_PART\n"
+        "1|95112|ZCTA5 95112|06085|Santa Clara County|9000\n"
+        "2|94303|ZCTA5 94303|06081|San Mateo County|4000\n"
+        "2|94303|ZCTA5 94303|06085|Santa Clara County|6000\n"
+        "3|94025|ZCTA5 94025|06081|San Mateo County|8000\n"
+        "3|94025|ZCTA5 94025|06085|Santa Clara County|10\n"
+    )
+    zips, names = parse_county_zip5s(rel, {"06085"})
+    assert zips == {"95112", "94303"}  # 94025 is mostly San Mateo, so it stays out
+    assert names == {"06085": "Santa Clara County"}
+
+    manifest = generate_sample_release(tmp_path / "sample", release_date="2026-12-02")
+    cfg = IngestConfig.from_env()
+    cfg.sample_mode = True
+    cfg.work_dir = tmp_path / "work"
+    cfg.plans_web_out = tmp_path / "plans.json"
+    cfg.web_dist_dir = tmp_path / "no-dist"
+    cfg.region_scope = RegionScope(zip5s=frozenset({"02114"}), label="Beacon Hill test")
+    store = StateStore(local_dir=tmp_path / "state")
+    summary = run_transform(manifest, cfg, store, tmp_path / "snap")
+
+    import duckdb
+
+    con = duckdb.connect()
+    try:
+        snap = (tmp_path / "snap").as_posix()
+        zips_seen = {r[0] for r in con.execute(f"SELECT DISTINCT zip FROM '{snap}/locations.parquet'").fetchall()}
+        assert zips_seen == {"02114"}
+        loc_ids = {r[0] for r in con.execute(f"SELECT fhir_id FROM '{snap}/locations.parquet'").fetchall()}
+        assert loc_ids == {"loc-mgh-main", "loc-mgh-heart", "loc-boston-eye"}
+        orphan_pracs = con.execute(
+            f"SELECT COUNT(*) FROM '{snap}/practitioners.parquet' p "
+            f"WHERE p.id NOT IN (SELECT practitioner_id FROM '{snap}/location_practitioners.parquet')"
+        ).fetchone()[0]
+        assert orphan_pracs == 0
+        orgs = {r[0] for r in con.execute(f"SELECT id FROM '{snap}/organizations.parquet'").fetchall()}
+        assert orgs <= {"org-mgh", "org-boston-eye"} and orgs
+        orphan_nets = con.execute(
+            f"SELECT COUNT(*) FROM '{snap}/networks.parquet' n "
+            f"WHERE n.id NOT IN (SELECT network_id FROM '{snap}/location_networks.parquet')"
+        ).fetchone()[0]
+        assert orphan_nets == 0
+    finally:
+        con.close()
+    assert summary["table_counts"]["locations"] == 3
+
+    plans = json.loads((tmp_path / "plans.json").read_text(encoding="utf-8"))
+    assert plans["region"]["label"] == "Beacon Hill test"
+    assert 42.3 < plans["region"]["lat"] < 42.4 and -71.1 < plans["region"]["lon"] < -71.0
+
+
+def test_cms_network_shapes_roll_up_to_locations(tmp_path: Path) -> None:
+    """CMS NPD types networks as {"text": "ntwk"} and publishes practitioner network membership as roles with
+    no location; both must still yield networks, plans and location_networks rows."""
+    import duckdb
+    import zstandard as zstd
+
+    from ingest.config import IngestConfig
+    from ingest.region import RegionScope
+    from ingest.sample_data import NETWORK_REF_EXT, generate_sample_release
+    from ingest.storage import StateStore
+    from ingest.transform import run_transform
+
+    manifest = generate_sample_release(tmp_path / "sample", release_date="2026-12-02")
+
+    def append(key: str, records: list[dict]) -> None:
+        path = manifest.iter_files(key)[0].local_path
+        raw = zstd.ZstdDecompressor().stream_reader(path.open("rb")).read().decode("utf-8")
+        raw = raw.rstrip("\n") + "\n" + "".join(json.dumps(r) + "\n" for r in records)
+        path.write_bytes(zstd.ZstdCompressor().compress(raw.encode("utf-8")))
+
+    append("01-Organization", [
+        {"resourceType": "Organization", "id": "net-cms-text", "active": True,
+         "type": [{"text": "ntwk"}], "name": "CMS Text-Typed Network"},
+    ])
+    append("05-InsurancePlan", [
+        {"resourceType": "InsurancePlan", "id": "plan-cms", "status": "unknown", "name": "CMS Shape Plan",
+         "ownedBy": {"reference": "Organization/payer-aetna"},
+         "network": [{"reference": "Organization/net-cms-text"}]},
+    ])
+    append("07-PractitionerRole", [
+        {"resourceType": "PractitionerRole", "id": "role-net-only", "active": True,
+         "practitioner": {"reference": "Practitioner/prac-01"},
+         "extension": [{"url": NETWORK_REF_EXT, "valueReference": {"reference": "Organization/net-cms-text"}}]},
+    ])
+
+    cfg = IngestConfig.from_env()
+    cfg.sample_mode = True
+    cfg.work_dir = tmp_path / "work"
+    cfg.plans_web_out = tmp_path / "plans.json"
+    cfg.web_dist_dir = tmp_path / "no-dist"
+    cfg.region_scope = RegionScope(zip5s=frozenset({"02114"}), label="test")
+    run_transform(manifest, cfg, StateStore(local_dir=tmp_path / "state"), tmp_path / "snap")
+
+    snap = (tmp_path / "snap").as_posix()
+    con = duckdb.connect()
+    try:
+        net = con.execute(
+            f"SELECT id, payer_name FROM '{snap}/networks.parquet' WHERE fhir_id = 'net-cms-text'"
+        ).fetchone()
+        assert net is not None and net[1] == "Aetna"
+        linked = con.execute(
+            f"SELECT COUNT(*) FROM '{snap}/location_networks.parquet' ln "
+            f"JOIN '{snap}/locations.parquet' l ON l.id = ln.location_id "
+            f"WHERE l.fhir_id = 'loc-mgh-main' AND ln.network_id = {net[0]}"
+        ).fetchone()[0]
+        assert linked == 1
+        assert con.execute(
+            f"SELECT COUNT(*) FROM '{snap}/insurance_plans.parquet' WHERE fhir_id = 'plan-cms'"
+        ).fetchone()[0] == 1
+    finally:
+        con.close()
+
+
+def test_d1_client_write_budget_and_daily_limit_error(monkeypatch) -> None:
+    """rows_written is summed from D1 meta; the budget and Cloudflare's free-tier daily-limit error
+    both raise D1DailyLimitReached at once (no retry loop)."""
+    import httpx
+    import pytest
+
+    from ingest.diff_and_sync import CloudflareD1Client, D1DailyLimitReached
+
+    monkeypatch.setattr("ingest.diff_and_sync.time.sleep", lambda s: None)
+    req = httpx.Request("POST", "https://api.cloudflare.com/client/v4/accounts/acc/d1/database/db/query")
+    calls = {"n": 0}
+
+    client = CloudflareD1Client("acc", "tok", "db", requests_per_second=100.0, max_retries=3, rows_written_budget=10)
+    try:
+        def ok(url, headers=None, json=None):
+            calls["n"] += 1
+            return httpx.Response(
+                200,
+                json={"success": True, "result": [{"success": True, "results": [], "meta": {"rows_written": 6}}]},
+                request=req,
+            )
+
+        monkeypatch.setattr(client._client, "post", ok)
+        client.execute_sql("INSERT 1;")
+        client.execute_sql("INSERT 2;")
+        assert client.rows_written == 12
+        with pytest.raises(D1DailyLimitReached):
+            client.execute_sql("INSERT 3;")
+        assert calls["n"] == 2
+
+        client.rows_written_budget = 0
+        limit_body = {
+            "success": False,
+            "errors": [{"code": 7500, "message": "Your account has exceeded D1's free tier daily row write limit."}],
+        }
+        for status in (429, 400):
+            calls["n"] = 0
+            monkeypatch.setattr(
+                client._client,
+                "post",
+                lambda url, headers=None, json=None, status=status: (
+                    calls.__setitem__("n", calls["n"] + 1) or httpx.Response(status, json=limit_body, request=req)
+                ),
+            )
+            with pytest.raises(D1DailyLimitReached):
+                client.execute_sql("INSERT 4;")
+            assert calls["n"] == 1
+    finally:
+        client.close()
+
+
+def test_resumed_reconcile_skips_rows_d1_already_holds(tmp_path: Path, monkeypatch) -> None:
+    """A rerun after a paused sync (sync_in_progress=1, no trusted snapshot) rewrites nothing that already matches."""
+    from ingest.config import IngestConfig
+    from ingest.diff_and_sync import apply_diff_to_d1
+    from ingest.manifest import ReleaseManifest
+
+    state_dir = tmp_path / "state"
+    db_path = tmp_path / "resume.sqlite"
+    _init_sqlite_from_migration(db_path)
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(tmp_path / "work"))
+    args = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-02"])
+    assert run_pipeline(args) == 0
+    snap = _latest_snapshot_dir(state_dir)
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        with con:
+            con.execute("CREATE TABLE _writes (n INTEGER);")
+            for tbl in ("organizations", "locations", "practitioners", "location_practitioners", "networks"):
+                con.execute(
+                    f"CREATE TRIGGER _w_{tbl} AFTER UPDATE ON {tbl} BEGIN INSERT INTO _writes VALUES (1); END;"
+                )
+            # One genuinely changed row must still be written.
+            con.execute("UPDATE locations SET name = 'Stale Name' WHERE fhir_id = 'loc-boston-eye';")
+            # A stale R*Tree point only 5e-5 degrees off must still be rewritten (not float32 slack).
+            con.execute(
+                "UPDATE locations_rtree SET min_lat = min_lat + 5e-5, max_lat = max_lat + 5e-5 "
+                "WHERE id = (SELECT id FROM locations WHERE fhir_id = 'loc-boston-eye');"
+            )
+            con.execute("DELETE FROM _writes;")
+            con.execute("UPDATE release_meta SET sync_in_progress = 1 WHERE id = 1;")
+    finally:
+        con.close()
+
+    cfg = IngestConfig.from_env()
+    cfg.local_d1 = True
+    cfg.local_d1_sqlite_path = db_path
+    summary = apply_diff_to_d1(snap, None, ReleaseManifest(release_date="2026-12-02", manifest_hash="same"), cfg)
+    assert summary["locations_rtree"]["upserts"] == 1
+    assert summary["name_fts"]["upserts"] == 0
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM _writes").fetchone()[0] == 1
+        assert con.execute(
+            "SELECT name FROM locations WHERE fhir_id = 'loc-boston-eye'"
+        ).fetchone()[0] != "Stale Name"
+        assert con.execute("SELECT sync_in_progress FROM release_meta WHERE id = 1").fetchone()[0] == 0
+    finally:
+        con.close()
+
+
+def test_paused_d1_sync_exits_zero_without_vouching_for_snapshot(tmp_path: Path, monkeypatch) -> None:
+    """Reaching the daily D1 allowance ends the run with 0 (no Cloud Run retry) and records no completion state."""
+    import ingest.main as main_mod
+    from ingest.diff_and_sync import D1DailyLimitReached
+
+    state_dir = tmp_path / "state"
+    db_path = tmp_path / "paused.sqlite"
+    _init_sqlite_from_migration(db_path)
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(tmp_path / "work"))
+
+    def paused(**_kwargs):
+        raise D1DailyLimitReached("budget")
+
+    monkeypatch.setattr(main_mod, "apply_diff_to_d1", paused)
+    args = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-02"])
+    assert run_pipeline(args) == 0
+    assert not (state_dir / "state" / "d1_manifest.json").exists()
+    assert not (state_dir / "state" / "last_manifest.json").exists()
+
+
+def test_region_scope_rejects_malformed_filters() -> None:
+    """A malformed filter must fail loudly rather than resolve to an inactive (nationwide) scope."""
+    import pytest
+
+    from ingest.region import resolve_region_scope
+
+    scope = resolve_region_scope("", "94043-1234, 2114")
+    assert scope.active and scope.zip5s == frozenset({"94043", "02114"})
+    for bad in ("Mountain View", "94043x", "940431234"):
+        with pytest.raises(ValueError):
+            resolve_region_scope("", bad)
+    with pytest.raises(ValueError):
+        resolve_region_scope("Santa Clara", "")
+
+
+def test_pieced_initial_load_spans_runs_then_completes(tmp_path: Path, monkeypatch) -> None:
+    """INGEST_INITIAL_LOAD_PIECES=3: three runs load cumulative thirds (each self-consistent), the last
+    one completes the release, and a fourth run sees nothing left to do."""
+    state_dir = tmp_path / "state"
+    db_path = tmp_path / "pieces.sqlite"
+    _init_sqlite_from_migration(db_path)
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setenv("INGEST_INITIAL_LOAD_PIECES", "3")
+    args = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-02"])
+    pending_path = state_dir / "state" / "pending_load.json"
+
+    def counts() -> tuple[int, int, int, str, int]:
+        con = sqlite3.connect(str(db_path))
+        try:
+            return (
+                con.execute("SELECT COUNT(*) FROM locations").fetchone()[0],
+                con.execute("SELECT COUNT(*) FROM locations_rtree").fetchone()[0],
+                con.execute("SELECT COUNT(*) FROM name_fts").fetchone()[0],
+                con.execute("SELECT manifest_hash FROM release_meta WHERE id = 1").fetchone()[0],
+                con.execute("PRAGMA foreign_key_check").fetchall().__len__(),
+            )
+        finally:
+            con.close()
+
+    seen_locations: list[int] = []
+    seen_hash_prefixes: set[str] = set()
+    for run in range(3):
+        assert run_pipeline(args) == 0
+        locs, rtree, fts, mhash, fk_violations = counts()
+        assert locs == rtree == fts and fk_violations == 0
+        seen_locations.append(locs)
+        seen_hash_prefixes.add(mhash[:12])
+        if run < 2:
+            assert json.loads(pending_path.read_text())["next_piece"] == run + 1
+    assert not pending_path.exists()
+    assert seen_locations[0] < seen_locations[1] < seen_locations[2] == 20
+    assert len(seen_hash_prefixes) == 3  # each piece busts the edge cache
+    d1_state = json.loads((state_dir / "state" / "d1_manifest.json").read_text())
+    assert d1_state["manifest_hash"] == counts()[3]
+
+    # Nothing pending and D1 matches the release: the next run is a no-op.
+    assert run_pipeline(args) == 0
+    assert counts()[0] == 20
+
+
+def test_pieced_load_retries_failed_first_pages_deploy(tmp_path: Path, monkeypatch) -> None:
+    """A Pages deploy failure after piece 1 must not advance the piece; the next run redeploys it."""
+    import pytest
+
+    import ingest.main as main_mod
+
+    state_dir = tmp_path / "state"
+    db_path = tmp_path / "pieces_pages.sqlite"
+    _init_sqlite_from_migration(db_path)
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setenv("INGEST_INITIAL_LOAD_PIECES", "3")
+    args = parse_args(["--sample", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-02"])
+    pending_path = state_dir / "state" / "pending_load.json"
+
+    def boom(**_kwargs):
+        raise RuntimeError("pages down")
+
+    monkeypatch.setattr(main_mod, "deploy_cloudflare_pages", boom)
+    with pytest.raises(RuntimeError):
+        run_pipeline(args)
+    pending = json.loads(pending_path.read_text())
+    assert pending["next_piece"] == 0 and not pending.get("pages_deployed")
+
+    deploys: list[str] = []
+    monkeypatch.setattr(
+        main_mod, "deploy_cloudflare_pages", lambda **kw: deploys.append(kw["manifest"].manifest_hash) or {}
+    )
+    monkeypatch.setattr(main_mod, "mark_pages_deployed_in_d1", lambda **_kw: None)
+    assert run_pipeline(args) == 0
+    pending = json.loads(pending_path.read_text())
+    assert pending["next_piece"] == 1 and pending["pages_deployed"] is True
+    assert run_pipeline(args) == 0  # piece 2: no redeploy
+    assert run_pipeline(args) == 0  # piece 3: final deploy
+    assert len(deploys) == 2 and not pending_path.exists()

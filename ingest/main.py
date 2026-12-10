@@ -12,6 +12,7 @@ Run modes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import shutil
@@ -22,6 +23,7 @@ from typing import Any
 from ingest.config import IngestConfig
 from ingest.diff_and_sync import (
     CloudflareD1Client,
+    D1DailyLimitReached,
     apply_diff_to_d1,
     ensure_remote_d1_schema,
     fetch_local_d1_release_meta,
@@ -29,8 +31,10 @@ from ingest.diff_and_sync import (
     mark_pages_deployed_in_d1,
     resolve_or_create_d1_database,
 )
-from ingest.manifest import fetch_cms_manifest, has_release_changed, validate_manifest
+from ingest.manifest import ReleaseManifest, fetch_cms_manifest, has_release_changed, validate_manifest
 from ingest.pages_deploy import deploy_cloudflare_pages
+from ingest.pieces import build_piece_snapshot, piece_manifest_hash
+from ingest.region import resolve_region_scope
 from ingest.sample_data import generate_sample_release
 from ingest.storage import auto_detect_state_store
 from ingest.transform import run_transform
@@ -73,12 +77,108 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run ingest even if the CMS manifest release date & checksums match the last successful run.",
     )
     parser.add_argument(
+        "--county-fips",
+        default=None,
+        help="Limit the ingest to these county FIPS codes, comma-separated (e.g. 06085 = Santa Clara County, CA). "
+        "Overrides INGEST_COUNTY_FIPS; pass an empty string for nationwide.",
+    )
+    parser.add_argument(
+        "--zip5",
+        default=None,
+        help="Limit the ingest to these 5-digit ZIP codes, comma-separated. Overrides INGEST_ZIP5_FILTER.",
+    )
+    parser.add_argument(
         "--release-date",
         type=str,
         default="2026-12-02",
         help="Release date label used in --sample mode (default: 2026-12-02).",
     )
     return parser.parse_args(argv)
+
+
+PENDING_LOAD_PATH = "state/pending_load.json"
+
+
+def _scope_key(config: IngestConfig) -> str:
+    return config.region_scope.scope_key() if config.region_scope.active else ""
+
+
+def _run_pending_piece(pending: dict[str, Any], full_dir: Path, config: IngestConfig, store: Any) -> int:
+    """Sync the next piece of a pieced full load; the last piece completes the release normally."""
+    pieces = int(pending["pieces"])
+    piece = min(int(pending["next_piece"]), pieces - 1)
+    manifest = ReleaseManifest(release_date=pending["release_date"], manifest_hash=pending["manifest_hash"])
+    final = piece == pieces - 1
+    logger.info(
+        "Full D1 load piece %d of %d for release %s (%s)%s",
+        piece + 1,
+        pieces,
+        manifest.release_date,
+        manifest.manifest_hash[:12],
+        " (final: whole snapshot)" if final else "",
+    )
+    if final:
+        sync_dir, sync_manifest = full_dir, manifest
+    else:
+        sync_dir = build_piece_snapshot(
+            full_dir,
+            config.work_dir / "piece_snapshot",
+            piece,
+            pieces,
+            memory_limit=config.duckdb_memory_limit,
+            temp_dir=config.work_dir / "duckdb_piece_tmp",
+        )
+        sync_manifest = ReleaseManifest(
+            release_date=manifest.release_date,
+            manifest_hash=piece_manifest_hash(manifest.manifest_hash, piece, pieces),
+        )
+    try:
+        sync_summary = apply_diff_to_d1(
+            new_snapshot_dir=sync_dir, prev_snapshot_dir=None, manifest=sync_manifest, config=config
+        )
+    except D1DailyLimitReached as exc:
+        logger.warning(
+            "Piece %d of %d paused at D1's daily write allowance (%s); the next run resumes it.",
+            piece + 1,
+            pieces,
+            exc,
+        )
+        return 0
+
+    if not final:
+        pages_summary: dict[str, Any] = {"skipped": True, "reason": "already deployed for this load"}
+        if not pending.get("pages_deployed"):
+            # Publish this release's plans.json / region view now; D1 fills in over the next runs.
+            # Advance the piece only after this succeeds, so a failed deploy is retried next run.
+            pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
+        pending["pages_deployed"] = True
+        pending["next_piece"] = piece + 1
+        store.write_json(PENDING_LOAD_PATH, pending)
+        logger.info(
+            "Piece %d of %d synced; %d piece(s) left for the next run(s).\n%s",
+            piece + 1,
+            pieces,
+            pieces - piece - 1,
+            json.dumps({"d1_sync": sync_summary, "pages_deploy": pages_summary}, indent=2, default=str),
+        )
+        return 0
+
+    d1_state = manifest.to_state_dict()
+    d1_state["snapshot_prefix"] = pending["snapshot_prefix"]
+    store.write_json("state/d1_manifest.json", d1_state)
+    store.delete(PENDING_LOAD_PATH)
+    pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
+    if not pages_summary.get("skipped", False):
+        mark_pages_deployed_in_d1(manifest=manifest, config=config)
+    store.write_json("state/last_manifest.json", d1_state)
+    logger.info(
+        "Full D1 load complete (%d pieces) for release %s (%s).\n%s",
+        pieces,
+        manifest.release_date,
+        manifest.manifest_hash[:12],
+        json.dumps({"d1_sync": sync_summary, "pages_deploy": pages_summary}, indent=2, default=str),
+    )
+    return 0
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
@@ -88,6 +188,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
     config.local_d1 = bool(args.local_d1 or args.local_d1_sqlite is not None)
     config.local_d1_sqlite_path = args.local_d1_sqlite
     config.force = bool(args.force)
+    if args.county_fips is not None:
+        config.region_county_fips = args.county_fips.strip()
+    if args.zip5 is not None:
+        config.region_zip5 = args.zip5.strip()
+    config.region_scope = resolve_region_scope(
+        config.region_county_fips, config.region_zip5, cache_dir=config.work_dir / "region"
+    )
 
     store = auto_detect_state_store(
         gcs_bucket="" if config.sample_mode else config.gcs_bucket,
@@ -119,6 +226,23 @@ def run_pipeline(args: argparse.Namespace) -> int:
         finally:
             bootstrap_client.close()
 
+    # 1b. A pieced full load still in progress takes priority over checking CMS for a new release.
+    pending = store.read_json(PENDING_LOAD_PATH)
+    if pending and pending.get("manifest_hash"):
+        if config.force or pending.get("scope_key", "") != _scope_key(config):
+            logger.warning("Discarding pending pieced load (--force or region scope changed).")
+            store.delete(PENDING_LOAD_PATH)
+        else:
+            full_dir = config.work_dir / "new_snapshot"
+            if full_dir.exists():
+                shutil.rmtree(full_dir)
+            files = store.download_directory(str(pending["snapshot_prefix"]), full_dir)
+            if any(p.suffix == ".parquet" for p in files):
+                store.download_file(f"{pending['snapshot_prefix']}/plans.json", config.plans_web_out)
+                return _run_pending_piece(pending, full_dir, config, store)
+            logger.warning("Pending load snapshot %s is missing; starting a new load.", pending["snapshot_prefix"])
+            store.delete(PENDING_LOAD_PATH)
+
     # 2. Manifest discovery / sample generation (strictly validated before any transform or sync)
     if config.sample_mode:
         sample_dir = config.work_dir / "sample_ndjson"
@@ -131,6 +255,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
             manifest_url=config.cms_manifest_url,
         )
     validate_manifest(manifest)
+    if config.region_scope.active:
+        # A different scope is a different dataset: fold it into the hash so D1/Pages/snapshots re-sync.
+        manifest.manifest_hash = hashlib.sha256(
+            f"{manifest.manifest_hash}|{config.region_scope.scope_key()}".encode("utf-8")
+        ).hexdigest()
 
     logger.info(
         "Manifest release_date=%s hash=%s resources=%d",
@@ -178,6 +307,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     transform_summary: dict[str, Any]
     sync_summary: dict[str, Any]
+    d1_paused = False
 
     if can_resume_pages_only:
         logger.info(
@@ -247,17 +377,42 @@ def run_pipeline(args: argparse.Namespace) -> int:
             else:
                 logger.info("No existing D1 release_meta found; running initial load.")
 
-            sync_summary = apply_diff_to_d1(
-                new_snapshot_dir=new_snapshot_dir,
-                prev_snapshot_dir=prev_snapshot_dir if has_prev_snapshot else None,
-                manifest=manifest,
-                config=config,
-            )
+            if not has_prev_snapshot and config.initial_load_pieces > 1:
+                # Persist the snapshot (but not d1_manifest.json, which would vouch for D1) so the
+                # remaining pieces resume from it without re-downloading or re-transforming CMS data.
+                store.upload_directory(new_snapshot_dir, immutable_snapshot_prefix)
+                if config.plans_web_out.exists():
+                    store.upload_file(config.plans_web_out, plans_rel_path)
+                pending_state = {
+                    "release_date": manifest.release_date,
+                    "manifest_hash": manifest.manifest_hash,
+                    "snapshot_prefix": immutable_snapshot_prefix,
+                    "scope_key": _scope_key(config),
+                    "pieces": config.initial_load_pieces,
+                    "next_piece": 0,
+                }
+                store.write_json(PENDING_LOAD_PATH, pending_state)
+                return _run_pending_piece(pending_state, new_snapshot_dir, config, store)
+
+            try:
+                sync_summary = apply_diff_to_d1(
+                    new_snapshot_dir=new_snapshot_dir,
+                    prev_snapshot_dir=prev_snapshot_dir if has_prev_snapshot else None,
+                    manifest=manifest,
+                    config=config,
+                )
+            except D1DailyLimitReached as exc:
+                # Not a failure: rows already written stay, sync_in_progress stays 1, and the next run
+                # reconciles against D1 while skipping rows it already holds verbatim.
+                d1_paused = True
+                sync_summary = {"paused": str(exc)}
             if prev_snapshot_dir.exists():
                 shutil.rmtree(prev_snapshot_dir)
 
         # 6. Persist immutable snapshot + plans.json + state/d1_manifest.json (even if resuming after snapshot upload failure)
-        if not snapshot_already_persisted or config.force or not d1_already_synced:
+        if d1_paused:
+            pass  # D1 is incomplete for this manifest; persist nothing that would vouch for it.
+        elif not snapshot_already_persisted or config.force or not d1_already_synced:
             store.upload_directory(new_snapshot_dir, immutable_snapshot_prefix)
             if config.plans_web_out.exists():
                 store.upload_file(config.plans_web_out, plans_rel_path)
@@ -267,6 +422,18 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     # 7. Publish refreshed static SPA + Pages Functions (including updated plans.json) to Cloudflare Pages
     pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
+
+    if d1_paused:
+        # Pages now serves this region's plans.json/map center over the partially loaded D1.
+        logger.warning(
+            "D1 load for release %s (%s) is partial (daily write allowance reached). Pages deploy: %s. "
+            "Run the job again after 00:00 UTC (or let the daily schedule do it) to continue; exiting 0 so "
+            "Cloud Run does not retry into the same limit.",
+            manifest.release_date,
+            manifest.manifest_hash[:12],
+            "skipped" if pages_summary.get("skipped", False) else "done",
+        )
+        return 0
 
     # 8. Mark Pages deployment completed in D1 only when Pages actually deployed
     if not pages_summary.get("skipped", False):
@@ -290,7 +457,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
 def main() -> None:
     args = parse_args()
-    sys.exit(run_pipeline(args))
+    try:
+        sys.exit(run_pipeline(args))
+    except D1DailyLimitReached as exc:
+        # Hit outside the sync itself (schema bootstrap, release_meta read/write): nothing to retry today.
+        logger.warning("Cloudflare D1 daily limit reached (%s); run again after 00:00 UTC.", exc)
+        sys.exit(0)
 
 
 if __name__ == "__main__":

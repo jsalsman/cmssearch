@@ -6,6 +6,10 @@ import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ingest.region import RegionScope
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -51,8 +55,20 @@ class IngestConfig:
     d1_batch_size: int = 200
     d1_max_statement_bytes: int = 45_000
     d1_requests_per_second: float = 3.5
+    # Stop a remote D1 sync cleanly (exit 0, resumable) once D1 reports this many rows written in the
+    # run; 0 = unlimited. Set ~90000 on Workers Free (100k rows written/day, index entries included).
+    d1_rows_written_budget: int = 0
+    # Split a full load (no trusted prior snapshot) into this many cumulative pieces, one per run;
+    # later runs finish pending pieces before any normal update. 1 = load everything in one run.
+    initial_load_pieces: int = 1
     census_geocoder_enabled: bool = True
     census_batch_size: int = 1000
+
+    # Optional geographic scope (empty = nationwide). County FIPS codes and/or explicit 5-digit ZIPs.
+    region_county_fips: str = ""
+    region_zip5: str = ""
+    # Resolved at runtime by ingest.region.resolve_region_scope(); None or inactive = nationwide.
+    region_scope: "RegionScope | None" = None
 
     # Runtime flags
     sample_mode: bool = False
@@ -87,7 +103,11 @@ class IngestConfig:
             d1_batch_size=int(os.environ.get("D1_BATCH_SIZE", "200")),
             d1_max_statement_bytes=int(os.environ.get("D1_MAX_STATEMENT_BYTES", "45000")),
             d1_requests_per_second=float(os.environ.get("D1_REQUESTS_PER_SECOND", "3.5")),
+            d1_rows_written_budget=int(os.environ.get("D1_ROWS_WRITTEN_BUDGET", "0") or 0),
+            initial_load_pieces=max(1, int(os.environ.get("INGEST_INITIAL_LOAD_PIECES", "1") or 1)),
             census_geocoder_enabled=os.environ.get("CENSUS_GEOCODER_ENABLED", "true").lower()
             not in ("0", "false", "no"),
             pages_branch=os.environ.get("CLOUDFLARE_PAGES_BRANCH", "main").strip(),
+            region_county_fips=os.environ.get("INGEST_COUNTY_FIPS", "").strip(),
+            region_zip5=os.environ.get("INGEST_ZIP5_FILTER", "").strip(),
         )

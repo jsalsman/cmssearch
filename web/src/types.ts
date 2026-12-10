@@ -39,11 +39,20 @@ export interface NetworkItem {
   payer: string;
 }
 
+export interface RegionView {
+  label: string;
+  lat: number;
+  lon: number;
+  zoom: number;
+}
+
 export interface PlansBundle {
   version: number;
   release_date: string;
   plans: PlanItem[];
   networks: NetworkItem[];
+  /** Present when the ingest was limited to a region (e.g. one county). */
+  region?: RegionView;
 }
 
 export interface LocationPin {

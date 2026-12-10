@@ -184,6 +184,32 @@ gcloud scheduler jobs create http cmssearch-npd-daily \
 
 *(Optional)* If you want persistent GCS Parquet diffs & geocoding cache under a custom bucket name instead of the auto-created `gs://<project-id>-cmssearch-state`, grant `roles/storage.objectAdmin` to your Cloud Run Job service account or pass `GCS_BUCKET=<your-bucket>`.
 
+### Optional: Limit the Ingest to a Region (Fits D1's Free Tier)
+
+The nationwide release (~2.7M locations, ~7.6M practitioners) writes far more rows than the Workers Free plan's 100,000 D1 rows written per day. To serve one area instead, set `INGEST_COUNTY_FIPS` (comma-separated 5-digit county FIPS codes) or `INGEST_ZIP5_FILTER` (comma-separated ZIPs) on the job. Counties resolve to ZIP codes through the Census 2020 ZCTA-to-county relationship file (a ZCTA spanning counties goes to the county with most of its land). Only in-scope locations are kept and geocoded, and practitioners, organizations, networks and plans are pruned to those the locations reference. The map opens on the region by default.
+
+```bash
+# Santa Clara County, CA
+gcloud run jobs update cmssearch-npd-ingest \
+  --project="$GCP_PROJECT_ID" \
+  --region="$GCP_REGION" \
+  --update-env-vars=INGEST_COUNTY_FIPS=06085
+```
+
+The scope is folded into the manifest hash, so changing it (or removing it with `--remove-env-vars=INGEST_COUNTY_FIPS`) forces a full re-sync on the next run. One-off runs can pass `--args="--county-fips,06085"` instead.
+
+Even one county can exceed 100,000 rows written (D1 counts every index entry), so on Workers Free split the first load with `INGEST_INITIAL_LOAD_PIECES`. The first run downloads and transforms the release, saves its snapshot to GCS, and loads the first piece; each later run (the daily schedule, for example) finishes the next piece from that snapshot before it checks CMS for anything new, and the last piece completes the release. Pieces are cumulative and balanced by estimated rows written, and each holds whole locations with their practitioners, networks, map and search rows, so the site works for part of the area from the first run.
+
+`D1_ROWS_WRITTEN_BUDGET` (about 85000) is a safety net: when a run reaches it, or D1 itself reports the free tier's daily limit, the sync pauses with what it has written, exits 0 (no Cloud Run retry), and the next run after 00:00 UTC resumes the same piece, skipping rows D1 already holds. gcloud splits `--update-env-vars` on commas, so use its `^;^` delimiter syntax for ZIP lists:
+
+```bash
+# Palo Alto + Mountain View, CA (~205k rows written): three daily pieces of ~69k on Workers Free
+gcloud run jobs update cmssearch-npd-ingest \
+  --project="$GCP_PROJECT_ID" \
+  --region="$GCP_REGION" \
+  --update-env-vars='^;^INGEST_ZIP5_FILTER=94301,94303,94304,94306,94040,94041,94043;INGEST_INITIAL_LOAD_PIECES=3;D1_ROWS_WRITTEN_BUDGET=85000'
+```
+
 ---
 
 ## 2. Local Development Quickstart

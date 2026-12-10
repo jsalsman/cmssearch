@@ -232,6 +232,61 @@ def _populate_duckdb_existing_pks(
     return total
 
 
+def _populate_duckdb_rows(
+    con: duckdb.DuckDBPyConnection,
+    temp_table: str,
+    query_fn: Callable[[str], list[dict[str, Any]]],
+    table_name: str,
+    key_col: str,
+    columns: tuple[tuple[str, str, str], ...],
+    page_size: int = 2000,
+) -> int:
+    """Copy D1 rows into a DuckDB temp table, keyset-paginated on an integer `key_col`.
+
+    `columns` holds (sql_expr, alias, duckdb_type); the first must be the key itself.
+    """
+    con.execute(f"DROP TABLE IF EXISTS {temp_table};")
+    con.execute(
+        f"CREATE TEMP TABLE {temp_table} ({', '.join(f'{alias} {typ}' for _e, alias, typ in columns)});"
+    )
+    select_sql = ", ".join(f"{expr} AS {alias}" for expr, alias, _t in columns)
+    aliases = [alias for _e, alias, _t in columns]
+    arrow_types = {"BIGINT": pa.int64(), "DOUBLE": pa.float64(), "VARCHAR": pa.string()}
+    total = 0
+    last: int | None = None
+    while True:
+        where = f"WHERE {key_col} > {last} " if last is not None else ""
+        rows = query_fn(f"SELECT {select_sql} FROM {table_name} {where}ORDER BY {key_col} LIMIT {page_size};")
+        if not rows:
+            break
+        page = pa.table(
+            {
+                alias: pa.array([r.get(alias) for r in rows], type=arrow_types[typ])
+                for _e, alias, typ in columns
+            }
+        )
+        con.register("_row_page", page)
+        con.execute(f"INSERT INTO {temp_table} SELECT {', '.join(aliases)} FROM _row_page;")
+        con.unregister("_row_page")
+        total += len(rows)
+        last = int(rows[-1][aliases[0]])
+        if len(rows) < page_size:
+            break
+    return total
+
+
+_RTREE_ROW_COLUMNS = (
+    ("id", "id", "BIGINT"),
+    ("min_lat", "min_lat", "DOUBLE"),
+    ("max_lat", "max_lat", "DOUBLE"),
+    ("min_lon", "min_lon", "DOUBLE"),
+    ("max_lon", "max_lon", "DOUBLE"),
+)
+_FTS_ROW_COLUMNS = (("rowid", "location_id", "BIGINT"),) + tuple(
+    (col, col, "VARCHAR") for col in FTS_SPEC.columns[1:]
+)
+
+
 def _iter_cursor_rows(cur: duckdb.DuckDBPyConnection, fetch_size: int = 1000) -> Iterator[tuple[Any, ...]]:
     while True:
         batch = cur.fetchmany(fetch_size)
@@ -252,7 +307,14 @@ def _iter_byte_bounded_upserts(
     non_pk_cols = [c for c in spec.columns if c not in spec.pk_columns]
     if non_pk_cols:
         update_set = ", ".join(f"{col}=excluded.{col}" for col in non_pk_cols)
-        suffix = f" ON CONFLICT ({pk_sql}) DO UPDATE SET {update_set};"
+        # Skip identical rows: D1 bills (and the free tier caps) rows written, so a resumed or
+        # reconciling sync must not rewrite rows (and their index entries) that already match.
+        cur_vals = ", ".join(f"{spec.name}.{col}" for col in non_pk_cols)
+        new_vals = ", ".join(f"excluded.{col}" for col in non_pk_cols)
+        suffix = (
+            f" ON CONFLICT ({pk_sql}) DO UPDATE SET {update_set} "
+            f"WHERE ({cur_vals}) IS NOT ({new_vals});"
+        )
     else:
         suffix = f" ON CONFLICT ({pk_sql}) DO NOTHING;"
     prefix = f"INSERT INTO {spec.name} ({cols_sql}) VALUES "
@@ -597,6 +659,19 @@ def mark_pages_deployed_in_d1(manifest: ReleaseManifest, config: IngestConfig) -
             client.close()
 
 
+class D1DailyLimitReached(RuntimeError):
+    """D1 refused (or would exceed) the day's row-write allowance; resume after 00:00 UTC.
+
+    Raised both for the client-side `D1_ROWS_WRITTEN_BUDGET` and for Cloudflare's own Workers Free
+    "exceeded D1's free tier daily row write/read limit" errors, which no retry can fix today.
+    """
+
+
+def _is_daily_limit_error(text: str) -> bool:
+    low = text.lower()
+    return "daily row" in low and "limit" in low
+
+
 class CloudflareD1Client:
     """Rate-limited Cloudflare D1 HTTP API client respecting Cloudflare's 4 req/s cap and Retry-After."""
 
@@ -607,6 +682,7 @@ class CloudflareD1Client:
         database_id: str,
         requests_per_second: float = 3.5,
         max_retries: int = 10,
+        rows_written_budget: int = 0,
     ) -> None:
         if not (account_id and api_token and database_id):
             raise ValueError(
@@ -622,6 +698,9 @@ class CloudflareD1Client:
         self.max_retries = max_retries
         self._last_req = 0.0
         self._client = httpx.Client(timeout=60.0)
+        # Sum of meta.rows_written that D1 reported (index entries included); 0 budget = unlimited.
+        self.rows_written = 0
+        self.rows_written_budget = max(0, int(rows_written_budget))
 
     def close(self) -> None:
         self._client.close()
@@ -636,6 +715,10 @@ class CloudflareD1Client:
             return None
 
     def execute_sql(self, sql: str) -> dict[str, Any]:
+        if self.rows_written_budget and self.rows_written >= self.rows_written_budget:
+            raise D1DailyLimitReached(
+                f"D1_ROWS_WRITTEN_BUDGET reached ({self.rows_written} >= {self.rows_written_budget} rows written)"
+            )
         elapsed = time.monotonic() - self._last_req
         if elapsed < self.min_interval:
             time.sleep(self.min_interval - elapsed)
@@ -644,6 +727,8 @@ class CloudflareD1Client:
             self._last_req = time.monotonic()
             try:
                 resp = self._client.post(self.url, headers=self.headers, json={"sql": sql})
+                if resp.status_code >= 400 and _is_daily_limit_error(resp.text):
+                    raise D1DailyLimitReached(f"Cloudflare D1 HTTP {resp.status_code}: {resp.text[:500]}")
                 if resp.status_code == 429 or resp.status_code >= 500:
                     retry_after = self._parse_retry_after(resp)
                     if attempt >= self.max_retries:
@@ -674,9 +759,15 @@ class CloudflareD1Client:
                     )
                 body = resp.json()
                 if not body.get("success", False):
+                    if _is_daily_limit_error(str(body.get("errors"))):
+                        raise D1DailyLimitReached(f"Cloudflare D1 API error: {body.get('errors')}")
                     raise RuntimeError(f"Cloudflare D1 API error: {body.get('errors')}")
                 for idx, item in enumerate(body.get("result") or []):
+                    if isinstance(item, dict):
+                        self.rows_written += int((item.get("meta") or {}).get("rows_written") or 0)
                     if isinstance(item, dict) and item.get("success") is False:
+                        if _is_daily_limit_error(str(item.get("error") or item)):
+                            raise D1DailyLimitReached(f"Cloudflare D1 statement {idx}: {item.get('error') or item}")
                         raise RuntimeError(
                             f"Cloudflare D1 statement {idx} failed: {item.get('error') or item}"
                         )
@@ -850,6 +941,7 @@ def apply_diff_to_d1(
         spec.name: {"upserts": 0, "deletes": 0} for spec in TABLE_SPECS
     }
     fts_stats = {"upserts": 0, "deletes": 0}
+    rtree_stats = {"upserts": 0}
 
     try:
         if config.local_d1:
@@ -868,6 +960,7 @@ def apply_diff_to_d1(
                 api_token=config.cloudflare_api_token,
                 database_id=config.cloudflare_d1_database_id,
                 requests_per_second=config.d1_requests_per_second,
+                rows_written_budget=config.d1_rows_written_budget,
             )
             query_fn = remote_client.query_rows
 
@@ -890,40 +983,33 @@ def apply_diff_to_d1(
 
             # Phase 1: Delete stale virtual-table rows (locations_rtree & name_fts) BEFORE deleting locations
             if prev_snapshot_dir is None:
-                rtree_existing = _populate_duckdb_existing_pks(
-                    duck_con, "_d1_rtree_pks", query_fn, "locations_rtree", ("id",), ("int",)
+                # Full rows (not just PKs): phases 4/5 skip virtual-table rows D1 already holds verbatim.
+                rtree_existing = _populate_duckdb_rows(
+                    duck_con, "_d1_rtree_rows", query_fn, "locations_rtree", "id", _RTREE_ROW_COLUMNS
                 )
                 if rtree_existing > 0:
                     reconciled_from_d1 = True
                     cur = duck_con.execute(
-                        f"SELECT id FROM _d1_rtree_pks EXCEPT SELECT id FROM read_parquet('{new_loc_parquet.as_posix()}')"
+                        f"SELECT id FROM _d1_rtree_rows EXCEPT SELECT id FROM read_parquet('{new_loc_parquet.as_posix()}')"
                     )
                     for stmt, _cnt in _iter_byte_bounded_deletes(
                         "locations_rtree", ("id",), _iter_cursor_rows(cur), batch_size, max_stmt_bytes
                     ):
                         executor.add(stmt)
-                duck_con.execute("DROP TABLE IF EXISTS _d1_rtree_pks;")
 
-                fts_existing = _populate_duckdb_existing_pks(
-                    duck_con,
-                    "_d1_fts_pks",
-                    query_fn,
-                    "name_fts",
-                    ("rowid",),
-                    ("int",),
-                    select_aliases=("id",),
+                fts_existing = _populate_duckdb_rows(
+                    duck_con, "_d1_fts_rows", query_fn, "name_fts", "rowid", _FTS_ROW_COLUMNS, page_size=500
                 )
                 if fts_existing > 0:
                     reconciled_from_d1 = True
                     cur = duck_con.execute(
-                        f"SELECT id FROM _d1_fts_pks EXCEPT SELECT id FROM read_parquet('{new_loc_parquet.as_posix()}')"
+                        f"SELECT location_id FROM _d1_fts_rows EXCEPT SELECT id FROM read_parquet('{new_loc_parquet.as_posix()}')"
                     )
                     for stmt, cnt in _iter_byte_bounded_deletes(
                         "name_fts", ("rowid",), _iter_cursor_rows(cur), batch_size, max_stmt_bytes
                     ):
                         executor.add(stmt)
                         fts_stats["deletes"] += cnt
-                duck_con.execute("DROP TABLE IF EXISTS _d1_fts_pks;")
             else:
                 cur = _diff_delete_cursor(duck_con, loc_spec, new_snapshot_dir, prev_snapshot_dir)
                 if cur is not None:
@@ -971,21 +1057,55 @@ def apply_diff_to_d1(
                         table_stats[spec.name]["upserts"] += cnt
 
             # Phase 4: R*Tree upserts for new/updated locations
-            loc_upsert_cur = _diff_upsert_cursor(duck_con, loc_spec, new_snapshot_dir, prev_snapshot_dir)
+            if prev_snapshot_dir is None and new_loc_parquet.exists():
+                # Reconcile/resume: skip a row only when D1's stored box still contains the exact point.
+                # SQLite's R*Tree rounds float32 bounds outward, so an unmoved point always passes; any
+                # move outside the stored box (however small) is rewritten. The width cap rejects boxes
+                # that are not a single point's float32 rounding.
+                loc_cols = ", ".join(f"l.{c}" for c in loc_spec.columns)
+                loc_upsert_cur = duck_con.execute(
+                    f"""
+                    SELECT {loc_cols} FROM read_parquet('{new_loc_parquet.as_posix()}') l
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM _d1_rtree_rows r
+                        WHERE r.id = l.id
+                          AND r.min_lat <= l.lat AND l.lat <= r.max_lat
+                          AND r.min_lon <= l.lon AND l.lon <= r.max_lon
+                          AND r.max_lat - r.min_lat < 1e-4 AND r.max_lon - r.min_lon < 1e-4
+                    )
+                    """
+                )
+            else:
+                loc_upsert_cur = _diff_upsert_cursor(duck_con, loc_spec, new_snapshot_dir, prev_snapshot_dir)
             if loc_upsert_cur is not None:
-                for stmt, _cnt in _iter_byte_bounded_rtree_upserts(
+                for stmt, cnt in _iter_byte_bounded_rtree_upserts(
                     _iter_cursor_rows(loc_upsert_cur), batch_size, max_stmt_bytes
                 ):
                     executor.add(stmt)
+                    rtree_stats["upserts"] += cnt
 
             # Phase 5: Atomic FTS5 upserts (DELETE + INSERT paired per batch for retry idempotency)
-            fts_upsert_cur = _diff_upsert_cursor(duck_con, FTS_SPEC, new_snapshot_dir, prev_snapshot_dir)
+            new_fts_parquet = new_snapshot_dir / f"{FTS_SPEC.name}.parquet"
+            if prev_snapshot_dir is None and new_fts_parquet.exists():
+                fts_cols = ", ".join(FTS_SPEC.columns)
+                fts_upsert_cur = duck_con.execute(
+                    f"""
+                    SELECT {fts_cols} FROM read_parquet('{new_fts_parquet.as_posix()}')
+                    EXCEPT
+                    SELECT {fts_cols} FROM _d1_fts_rows
+                    """
+                )
+            else:
+                fts_upsert_cur = _diff_upsert_cursor(duck_con, FTS_SPEC, new_snapshot_dir, prev_snapshot_dir)
             if fts_upsert_cur is not None:
                 for stmt_group, cnt in _iter_atomic_fts_upsert_batches(
                     _iter_cursor_rows(fts_upsert_cur), batch_size, max_stmt_bytes
                 ):
                     executor.execute_atomic_group(stmt_group)
                     fts_stats["upserts"] += cnt
+
+            duck_con.execute("DROP TABLE IF EXISTS _d1_rtree_rows;")
+            duck_con.execute("DROP TABLE IF EXISTS _d1_fts_rows;")
 
             # Phase 6: Update release_meta LAST (clears sync_in_progress=0; pages_deployed_hash stays '')
             updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1003,13 +1123,24 @@ def apply_diff_to_d1(
             with local_con:
                 _run_all_phases()
         else:
-            _run_all_phases()
+            try:
+                _run_all_phases()
+            except D1DailyLimitReached:
+                logger.warning(
+                    "D1 sync paused at the daily write allowance after %d rows written "
+                    "(statements queued per table: %s); sync_in_progress stays 1 so the next run resumes.",
+                    remote_client.rows_written if remote_client is not None else 0,
+                    table_stats,
+                )
+                raise
 
         summary: dict[str, Any] = {
             "tables": table_stats,
             "name_fts": fts_stats,
+            "locations_rtree": rtree_stats,
             "reconciled_from_d1": reconciled_from_d1,
             "statements_total": executor.statements_executed,
+            "rows_written": remote_client.rows_written if remote_client is not None else None,
             "target": "local_sqlite" if config.local_d1 else "cloudflare_d1_api",
         }
         if config.local_d1:
