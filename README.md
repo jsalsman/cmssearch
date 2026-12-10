@@ -144,6 +144,8 @@ gcloud run jobs execute cmssearch-npd-ingest \
 > ```
 > Then execute normally (without `--args`) to ingest the full live CMS NPD release!
 
+For the long first full run, `scripts/run_full_ingest.sh` starts step 6 under `nohup` (gcloud output goes to `logs/ingest-<timestamp>.log`), and `python3 scripts/ingest_progress.py [--save logs/container.log]` polls the execution's Cloud Logging entries every 20 seconds, printing new log lines, the current phase, and a phase-based ETA.
+
 ### Option B: Deploy via Google Cloud Console UI
 
 1. Build & push the image once using step 3 above (`cloudbuild.yaml`), or connect this GitHub repo to Cloud Build targeting `cloudbuild.yaml`.
