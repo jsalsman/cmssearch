@@ -14,4 +14,3 @@ ingest/.sample_work/
 .env
 .env.local
 .dev.vars
-logs/
