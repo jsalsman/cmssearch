@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""CMS National Provider Directory (NPD) periodic diff ingest job entrypoint.
+
+Run modes:
+  Production (Google Cloud Run Job — requires ONLY CLOUDFLARE_ACCOUNT_ID & CLOUDFLARE_API_TOKEN):
+    python3 -m ingest.main
+
+  Local sample test (seeds local Wrangler D1 + generates web/public/data/plans.json):
+    python3 -m ingest.main --sample --skip-pages-deploy --local-d1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+from ingest.config import IngestConfig
+from ingest.diff_and_sync import (
+    CloudflareD1Client,
+    apply_diff_to_d1,
+    ensure_remote_d1_schema,
+    fetch_local_d1_release_meta,
+    fetch_remote_d1_release_meta,
+    mark_pages_deployed_in_d1,
+    resolve_or_create_d1_database,
+)
+from ingest.manifest import fetch_cms_manifest, has_release_changed, validate_manifest
+from ingest.pages_deploy import deploy_cloudflare_pages
+from ingest.sample_data import generate_sample_release
+from ingest.storage import auto_detect_state_store
+from ingest.transform import run_transform
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("ingest.main")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="CMS NPD periodic diff ingest pipeline for Google Cloud Run Jobs."
+    )
+    parser.add_argument(
+        "--sample",
+        action="store_true",
+        help="Generate and ingest a local FHIR US NDH sample release instead of downloading 2.9 GB from CMS.",
+    )
+    parser.add_argument(
+        "--skip-pages-deploy",
+        action="store_true",
+        help="Skip publishing the updated static site to Cloudflare Pages after D1 sync.",
+    )
+    parser.add_argument(
+        "--local-d1",
+        action="store_true",
+        help="Apply diffs directly to Wrangler's local D1 SQLite file instead of the Cloudflare D1 HTTP API.",
+    )
+    parser.add_argument(
+        "--local-d1-sqlite",
+        type=Path,
+        default=None,
+        help="Explicit path to a local SQLite database file (implies --local-d1).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Run ingest even if the CMS manifest release date & checksums match the last successful run.",
+    )
+    parser.add_argument(
+        "--release-date",
+        type=str,
+        default="2026-12-02",
+        help="Release date label used in --sample mode (default: 2026-12-02).",
+    )
+    return parser.parse_args(argv)
+
+
+def run_pipeline(args: argparse.Namespace) -> int:
+    config = IngestConfig.from_env()
+    config.sample_mode = bool(args.sample)
+    config.skip_pages_deploy = bool(args.skip_pages_deploy)
+    config.local_d1 = bool(args.local_d1 or args.local_d1_sqlite is not None)
+    config.local_d1_sqlite_path = args.local_d1_sqlite
+    config.force = bool(args.force)
+
+    store = auto_detect_state_store(
+        gcs_bucket="" if config.sample_mode else config.gcs_bucket,
+        gcs_prefix=config.gcs_prefix,
+        local_dir=config.local_state_dir,
+        enable_gcp_autodiscovery=not config.sample_mode,
+    )
+
+    # 1. Auto-discover (or create) Cloudflare D1 database 'cmssearch' & bootstrap schema when remote
+    d1_meta: dict[str, str] | None = None
+    if config.local_d1:
+        d1_meta = fetch_local_d1_release_meta(config.local_d1_sqlite_path)
+    else:
+        config.cloudflare_d1_database_id = resolve_or_create_d1_database(
+            account_id=config.cloudflare_account_id,
+            api_token=config.cloudflare_api_token,
+            database_name=config.cloudflare_d1_database_name,
+            explicit_id=config.cloudflare_d1_database_id,
+        )
+        bootstrap_client = CloudflareD1Client(
+            account_id=config.cloudflare_account_id,
+            api_token=config.cloudflare_api_token,
+            database_id=config.cloudflare_d1_database_id,
+            requests_per_second=config.d1_requests_per_second,
+        )
+        try:
+            ensure_remote_d1_schema(bootstrap_client)
+            d1_meta = fetch_remote_d1_release_meta(bootstrap_client)
+        finally:
+            bootstrap_client.close()
+
+    # 2. Manifest discovery / sample generation (strictly validated before any transform or sync)
+    if config.sample_mode:
+        sample_dir = config.work_dir / "sample_ndjson"
+        logger.info("Running in --sample mode (release_date=%s)...", args.release_date)
+        manifest = generate_sample_release(sample_dir, release_date=args.release_date)
+    else:
+        logger.info("Checking CMS NPD manifest at %s...", config.cms_manifest_url or config.cms_downloads_url)
+        manifest = fetch_cms_manifest(
+            downloads_url=config.cms_downloads_url,
+            manifest_url=config.cms_manifest_url,
+        )
+    validate_manifest(manifest)
+
+    logger.info(
+        "Manifest release_date=%s hash=%s files=%d",
+        manifest.release_date,
+        manifest.manifest_hash[:12],
+        len(manifest.files),
+    )
+
+    # 3. Distinguish D1 sync completion vs full pipeline (D1 + Pages deploy + snapshot persistence)
+    d1_sync_interrupted = bool(d1_meta and d1_meta.get("sync_in_progress"))
+    d1_already_synced = bool(
+        d1_meta
+        and not d1_sync_interrupted
+        and d1_meta.get("release_date") == manifest.release_date
+        and d1_meta.get("manifest_hash") == manifest.manifest_hash
+    )
+    pages_already_deployed = config.skip_pages_deploy or bool(
+        d1_meta and d1_meta.get("pages_deployed_hash") == manifest.manifest_hash
+    )
+    store_up_to_date = not has_release_changed(manifest, store)
+
+    if not config.force and d1_already_synced and pages_already_deployed and (store_up_to_date or not store.is_gcs):
+        logger.info(
+            "CMS NPD release %s (%s) already synced and deployed; exiting with status 0.",
+            manifest.release_date,
+            manifest.manifest_hash[:12],
+        )
+        return 0
+
+    # 4. Download prior Parquet snapshot ONLY if D1 had a clean prior sync (sync_in_progress == 0)
+    #    AND the snapshot manifest hash matches D1's release_meta.manifest_hash.
+    prev_snapshot_dir = config.work_dir / "prev_snapshot"
+    if prev_snapshot_dir.exists():
+        shutil.rmtree(prev_snapshot_dir)
+
+    d1_manifest_state = store.read_json("state/d1_manifest.json") or store.read_json("state/last_manifest.json")
+    snapshot_hash = str(d1_manifest_state.get("manifest_hash") or "") if d1_manifest_state else ""
+    d1_hash = str(d1_meta.get("manifest_hash") or "") if d1_meta else ""
+
+    has_prev_snapshot = False
+    if d1_sync_interrupted:
+        logger.warning(
+            "Previous D1 sync was interrupted (sync_in_progress=1); "
+            "invalidating prior snapshot trust and forcing full D1 reconciliation."
+        )
+    elif d1_hash and snapshot_hash == d1_hash:
+        prev_files = store.download_directory("snapshots/latest", prev_snapshot_dir)
+        has_prev_snapshot = len(prev_files) > 0
+        logger.info("Prior snapshot files loaded (verified match with D1 %s): %d", d1_hash[:12], len(prev_files))
+    elif d1_hash:
+        logger.info(
+            "Prior snapshot hash (%s) does not match D1 manifest_hash (%s); "
+            "falling back to full D1 reconciliation.",
+            snapshot_hash[:12] or "none",
+            d1_hash[:12],
+        )
+    else:
+        logger.info("No existing D1 release_meta found; running initial load.")
+
+    # 5. Stream-decompress .ndjson.zst -> DuckDB -> geocode -> write new Parquet snapshot + plans.json
+    new_snapshot_dir = config.work_dir / "new_snapshot"
+    if new_snapshot_dir.exists():
+        shutil.rmtree(new_snapshot_dir)
+    transform_summary = run_transform(
+        manifest=manifest,
+        config=config,
+        store=store,
+        snapshot_dir=new_snapshot_dir,
+    )
+
+    # 6. Apply D1 diff unless D1 already completed for this exact manifest (e.g., resuming after Pages failure)
+    sync_summary: dict[str, Any]
+    if d1_already_synced and not config.force:
+        logger.info(
+            "D1 already holds release %s (%s); skipping redundant D1 sync and resuming remaining steps.",
+            manifest.release_date,
+            manifest.manifest_hash[:12],
+        )
+        sync_summary = {"resumed_skip": True, "release_date": manifest.release_date}
+    else:
+        sync_summary = apply_diff_to_d1(
+            new_snapshot_dir=new_snapshot_dir,
+            prev_snapshot_dir=prev_snapshot_dir if has_prev_snapshot else None,
+            manifest=manifest,
+            config=config,
+        )
+        # Persist the D1-synchronized snapshot immediately so a subsequent release can diff
+        # accurately against D1 even if the Pages deployment step below fails transiently.
+        safe_date = manifest.release_date.replace("/", "-")
+        store.upload_directory(new_snapshot_dir, f"snapshots/{safe_date}")
+        store.upload_directory(new_snapshot_dir, "snapshots/latest")
+        store.write_json("state/d1_manifest.json", manifest.to_state_dict())
+
+    # 7. Publish refreshed static SPA + Pages Functions (including updated plans.json) to Cloudflare Pages
+    pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
+
+    # 8. Mark Pages deployment completed in D1 only when Pages actually deployed
+    if not pages_summary.get("skipped", False):
+        mark_pages_deployed_in_d1(manifest=manifest, config=config)
+
+    # 9. Record full end-to-end completion state after both D1 and Pages succeed
+    store.write_json("state/last_manifest.json", manifest.to_state_dict())
+
+    report = {
+        "release_date": manifest.release_date,
+        "manifest_hash": manifest.manifest_hash,
+        "transform": transform_summary,
+        "d1_sync": sync_summary,
+        "pages_deploy": pages_summary,
+    }
+    logger.info("Ingest run succeeded:\n%s", json.dumps(report, indent=2))
+    return 0
+
+
+def main() -> None:
+    args = parse_args()
+    sys.exit(run_pipeline(args))
+
+
+if __name__ == "__main__":
+    main()

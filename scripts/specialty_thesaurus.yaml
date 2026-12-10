@@ -1,0 +1,615 @@
+# NUCC Healthcare Provider Taxonomy -> Patient-Friendly Specialty Thesaurus
+#
+# Structure:
+#   specialties: deterministic integer ID -> NUCC taxonomy code + canonical display name.
+#     Keep IDs immutable once assigned so D1 integer foreign keys remain stable across releases.
+#   concepts: patient-friendly layperson terms, abbreviations, and common conditions
+#     mapped many-to-many onto NUCC taxonomy codes.
+
+specialties:
+  - id: 1
+    nucc_code: "207Q00000X"
+    display_name: "Family Medicine"
+  - id: 2
+    nucc_code: "207R00000X"
+    display_name: "Internal Medicine"
+  - id: 3
+    nucc_code: "208D00000X"
+    display_name: "General Practice"
+  - id: 4
+    nucc_code: "363LF0000X"
+    display_name: "Family Nurse Practitioner"
+  - id: 5
+    nucc_code: "363A00000X"
+    display_name: "Physician Assistant"
+  - id: 6
+    nucc_code: "152W00000X"
+    display_name: "Optometry"
+  - id: 7
+    nucc_code: "207W00000X"
+    display_name: "Ophthalmology"
+  - id: 8
+    nucc_code: "207RC0000X"
+    display_name: "Cardiovascular Disease"
+  - id: 9
+    nucc_code: "207RI0011X"
+    display_name: "Interventional Cardiology"
+  - id: 10
+    nucc_code: "207RC0001X"
+    display_name: "Clinical Cardiac Electrophysiology"
+  - id: 11
+    nucc_code: "208G00000X"
+    display_name: "Thoracic Surgery (Cardiothoracic Vascular)"
+  - id: 12
+    nucc_code: "208000000X"
+    display_name: "Pediatrics"
+  - id: 13
+    nucc_code: "363LP0200X"
+    display_name: "Pediatric Nurse Practitioner"
+  - id: 14
+    nucc_code: "207V00000X"
+    display_name: "Obstetrics & Gynecology"
+  - id: 15
+    nucc_code: "176B00000X"
+    display_name: "Midwife"
+  - id: 16
+    nucc_code: "207N00000X"
+    display_name: "Dermatology"
+  - id: 17
+    nucc_code: "207X00000X"
+    display_name: "Orthopaedic Surgery"
+  - id: 18
+    nucc_code: "207XX0005X"
+    display_name: "Sports Medicine (Orthopaedic)"
+  - id: 19
+    nucc_code: "213E00000X"
+    display_name: "Podiatry"
+  - id: 20
+    nucc_code: "2084P0800X"
+    display_name: "Psychiatry"
+  - id: 21
+    nucc_code: "103T00000X"
+    display_name: "Psychologist"
+  - id: 22
+    nucc_code: "1041C0700X"
+    display_name: "Clinical Social Worker"
+  - id: 23
+    nucc_code: "101YM0800X"
+    display_name: "Mental Health Counselor"
+  - id: 24
+    nucc_code: "122300000X"
+    display_name: "General Practice Dentistry"
+  - id: 25
+    nucc_code: "1223X0400X"
+    display_name: "Orthodontics & Dentofacial Orthopedics"
+  - id: 26
+    nucc_code: "1223S0112X"
+    display_name: "Oral & Maxillofacial Surgery"
+  - id: 27
+    nucc_code: "1223P0221X"
+    display_name: "Pediatric Dentistry"
+  - id: 28
+    nucc_code: "2084N0400X"
+    display_name: "Neurology"
+  - id: 29
+    nucc_code: "207T00000X"
+    display_name: "Neurological Surgery"
+  - id: 30
+    nucc_code: "207RG0100X"
+    display_name: "Gastroenterology"
+  - id: 31
+    nucc_code: "207RE0101X"
+    display_name: "Endocrinology, Diabetes & Metabolism"
+  - id: 32
+    nucc_code: "207RP1001X"
+    display_name: "Pulmonary Disease"
+  - id: 33
+    nucc_code: "207RX0202X"
+    display_name: "Medical Oncology"
+  - id: 34
+    nucc_code: "207RH0003X"
+    display_name: "Hematology & Oncology"
+  - id: 35
+    nucc_code: "2085R0001X"
+    display_name: "Radiation Oncology"
+  - id: 36
+    nucc_code: "207Y00000X"
+    display_name: "Otolaryngology (ENT)"
+  - id: 37
+    nucc_code: "208800000X"
+    display_name: "Urology"
+  - id: 38
+    nucc_code: "207RN0300X"
+    display_name: "Nephrology"
+  - id: 39
+    nucc_code: "207RR0500X"
+    display_name: "Rheumatology"
+  - id: 40
+    nucc_code: "207K00000X"
+    display_name: "Allergy & Immunology"
+  - id: 41
+    nucc_code: "207RI0200X"
+    display_name: "Infectious Disease"
+  - id: 42
+    nucc_code: "207P00000X"
+    display_name: "Emergency Medicine"
+  - id: 43
+    nucc_code: "261QU0200X"
+    display_name: "Urgent Care Clinic"
+  - id: 44
+    nucc_code: "282N00000X"
+    display_name: "General Acute Care Hospital"
+  - id: 45
+    nucc_code: "282NC2000X"
+    display_name: "Children's Hospital"
+  - id: 46
+    nucc_code: "208600000X"
+    display_name: "General Surgery"
+  - id: 47
+    nucc_code: "208200000X"
+    display_name: "Plastic Surgery"
+  - id: 48
+    nucc_code: "2086S0129X"
+    display_name: "Vascular Surgery"
+  - id: 49
+    nucc_code: "225100000X"
+    display_name: "Physical Therapy"
+  - id: 50
+    nucc_code: "208100000X"
+    display_name: "Physical Medicine & Rehabilitation"
+  - id: 51
+    nucc_code: "111N00000X"
+    display_name: "Chiropractic"
+  - id: 52
+    nucc_code: "2085R0202X"
+    display_name: "Diagnostic Radiology"
+  - id: 53
+    nucc_code: "291U00000X"
+    display_name: "Clinical Medical Laboratory"
+  - id: 54
+    nucc_code: "333600000X"
+    display_name: "Pharmacy"
+  - id: 55
+    nucc_code: "207QG0300X"
+    display_name: "Geriatric Medicine"
+  - id: 56
+    nucc_code: "208VP0014X"
+    display_name: "Interventional Pain Medicine"
+  - id: 57
+    nucc_code: "261QF0400X"
+    display_name: "Federally Qualified Health Center (FQHC)"
+
+concepts:
+  - label: "Primary Care"
+    category: "Everyday Care"
+    synonyms:
+      - "primary care"
+      - "pcp"
+      - "family doctor"
+      - "general practitioner"
+      - "gp"
+      - "internist"
+      - "annual physical"
+      - "checkup"
+      - "regular doctor"
+      - "community health center"
+      - "fqhc"
+    nucc_codes:
+      - "207Q00000X"
+      - "207R00000X"
+      - "208D00000X"
+      - "363LF0000X"
+      - "363A00000X"
+      - "261QF0400X"
+
+  - label: "Eye Doctor (Optometry & Ophthalmology)"
+    category: "Vision"
+    synonyms:
+      - "eye doctor"
+      - "eye"
+      - "eyes"
+      - "vision"
+      - "optometrist"
+      - "ophthalmologist"
+      - "glasses"
+      - "contact lenses"
+      - "cataracts"
+      - "glaucoma"
+      - "lasik"
+      - "retina"
+    nucc_codes:
+      - "152W00000X"
+      - "207W00000X"
+
+  - label: "Heart & Cardiology"
+    category: "Heart & Vascular"
+    synonyms:
+      - "heart"
+      - "heart doctor"
+      - "cardiologist"
+      - "cardiology"
+      - "chest pain"
+      - "arrhythmia"
+      - "afib"
+      - "atrial fibrillation"
+      - "hypertension"
+      - "high blood pressure"
+      - "pacemaker"
+      - "heart surgery"
+    nucc_codes:
+      - "207RC0000X"
+      - "207RI0011X"
+      - "207RC0001X"
+      - "208G00000X"
+
+  - label: "Pediatrics (Children's Care)"
+    category: "Children & Family"
+    synonyms:
+      - "pediatrician"
+      - "kids doctor"
+      - "child doctor"
+      - "baby doctor"
+      - "children"
+      - "infant"
+      - "adolescent"
+      - "peds"
+    nucc_codes:
+      - "208000000X"
+      - "363LP0200X"
+      - "282NC2000X"
+
+  - label: "OB/GYN & Women's Health"
+    category: "Women's Health"
+    synonyms:
+      - "obgyn"
+      - "ob/gyn"
+      - "ob-gyn"
+      - "gynecologist"
+      - "obstetrician"
+      - "women's health"
+      - "pregnancy"
+      - "prenatal"
+      - "maternity"
+      - "midwife"
+      - "birth"
+    nucc_codes:
+      - "207V00000X"
+      - "176B00000X"
+
+  - label: "Skin & Dermatology"
+    category: "Skin"
+    synonyms:
+      - "skin doctor"
+      - "dermatologist"
+      - "derm"
+      - "rash"
+      - "acne"
+      - "eczema"
+      - "psoriasis"
+      - "mole check"
+      - "skin cancer"
+    nucc_codes:
+      - "207N00000X"
+
+  - label: "Bones, Joints & Orthopedics"
+    category: "Musculoskeletal"
+    synonyms:
+      - "orthopedist"
+      - "ortho"
+      - "bone doctor"
+      - "joint pain"
+      - "knee"
+      - "hip"
+      - "shoulder"
+      - "fracture"
+      - "sports injury"
+      - "sports medicine"
+      - "acl"
+    nucc_codes:
+      - "207X00000X"
+      - "207XX0005X"
+
+  - label: "Foot & Ankle (Podiatry)"
+    category: "Musculoskeletal"
+    synonyms:
+      - "foot doctor"
+      - "podiatrist"
+      - "ankle"
+      - "bunions"
+      - "plantar fasciitis"
+      - "ingrown toenail"
+    nucc_codes:
+      - "213E00000X"
+      - "207X00000X"
+
+  - label: "Mental & Behavioral Health"
+    category: "Mental Health"
+    synonyms:
+      - "mental health"
+      - "behavioral health"
+      - "therapist"
+      - "therapy"
+      - "psychiatrist"
+      - "psychologist"
+      - "counselor"
+      - "social worker"
+      - "lcsw"
+      - "anxiety"
+      - "depression"
+      - "adhd"
+      - "ptsd"
+      - "bipolar"
+    nucc_codes:
+      - "2084P0800X"
+      - "103T00000X"
+      - "1041C0700X"
+      - "101YM0800X"
+
+  - label: "Dentist & Oral Care"
+    category: "Dental"
+    synonyms:
+      - "dentist"
+      - "dental"
+      - "teeth"
+      - "toothache"
+      - "orthodontist"
+      - "braces"
+      - "oral surgeon"
+      - "wisdom teeth"
+      - "cavity"
+      - "kids dentist"
+    nucc_codes:
+      - "122300000X"
+      - "1223X0400X"
+      - "1223S0112X"
+      - "1223P0221X"
+
+  - label: "Brain, Spine & Neurology"
+    category: "Brain & Nerves"
+    synonyms:
+      - "neurologist"
+      - "neuro"
+      - "brain doctor"
+      - "migraine"
+      - "headache"
+      - "seizure"
+      - "epilepsy"
+      - "stroke"
+      - "parkinsons"
+      - "memory loss"
+      - "neurosurgeon"
+      - "spine"
+    nucc_codes:
+      - "2084N0400X"
+      - "207T00000X"
+
+  - label: "Stomach & Digestive (GI)"
+    category: "Digestive"
+    synonyms:
+      - "stomach doctor"
+      - "gi"
+      - "gi doctor"
+      - "gastroenterologist"
+      - "colonoscopy"
+      - "acid reflux"
+      - "gerd"
+      - "ibs"
+      - "crohns"
+      - "liver"
+      - "ulcer"
+    nucc_codes:
+      - "207RG0100X"
+
+  - label: "Diabetes, Thyroid & Endocrinology"
+    category: "Hormones & Metabolism"
+    synonyms:
+      - "endocrinologist"
+      - "endo"
+      - "diabetes"
+      - "thyroid"
+      - "hormone doctor"
+      - "insulin"
+      - "metabolism"
+      - "pcos"
+    nucc_codes:
+      - "207RE0101X"
+
+  - label: "Lungs & Breathing (Pulmonology)"
+    category: "Respiratory"
+    synonyms:
+      - "lung doctor"
+      - "pulmonologist"
+      - "asthma"
+      - "copd"
+      - "breathing"
+      - "sleep apnea"
+      - "chronic cough"
+      - "shortness of breath"
+    nucc_codes:
+      - "207RP1001X"
+
+  - label: "Cancer & Oncology"
+    category: "Cancer Care"
+    synonyms:
+      - "cancer"
+      - "cancer doctor"
+      - "oncologist"
+      - "chemotherapy"
+      - "radiation"
+      - "hematologist"
+      - "tumor"
+      - "leukemia"
+    nucc_codes:
+      - "207RX0202X"
+      - "207RH0003X"
+      - "2085R0001X"
+
+  - label: "Ear, Nose & Throat (ENT)"
+    category: "ENT"
+    synonyms:
+      - "ent"
+      - "ear nose throat"
+      - "sinus"
+      - "sinusitis"
+      - "hearing loss"
+      - "ear infection"
+      - "tonsils"
+      - "vertigo"
+      - "snoring"
+    nucc_codes:
+      - "207Y00000X"
+
+  - label: "Urology & Kidney Care"
+    category: "Kidney & Urinary"
+    synonyms:
+      - "urologist"
+      - "kidney"
+      - "kidney doctor"
+      - "kidney stones"
+      - "nephrologist"
+      - "prostate"
+      - "bladder"
+      - "uti"
+      - "dialysis"
+    nucc_codes:
+      - "208800000X"
+      - "207RN0300X"
+
+  - label: "Arthritis & Autoimmune (Rheumatology)"
+    category: "Autoimmune"
+    synonyms:
+      - "rheumatologist"
+      - "arthritis"
+      - "lupus"
+      - "autoimmune"
+      - "gout"
+      - "fibromyalgia"
+      - "joint swelling"
+    nucc_codes:
+      - "207RR0500X"
+
+  - label: "Allergies & Immunology"
+    category: "Allergy"
+    synonyms:
+      - "allergist"
+      - "allergies"
+      - "food allergy"
+      - "hives"
+      - "hay fever"
+      - "allergy shots"
+      - "immunologist"
+    nucc_codes:
+      - "207K00000X"
+
+  - label: "Emergency & Urgent Care"
+    category: "Immediate Care"
+    synonyms:
+      - "er"
+      - "emergency room"
+      - "emergency"
+      - "urgent care"
+      - "walk-in clinic"
+      - "walk in"
+      - "immediate care"
+      - "hospital"
+    nucc_codes:
+      - "207P00000X"
+      - "261QU0200X"
+      - "282N00000X"
+      - "282NC2000X"
+
+  - label: "Hospitals"
+    category: "Facilities"
+    synonyms:
+      - "hospital"
+      - "medical center"
+      - "acute care"
+      - "inpatient"
+      - "children's hospital"
+    nucc_codes:
+      - "282N00000X"
+      - "282NC2000X"
+
+  - label: "Surgery"
+    category: "Surgery"
+    synonyms:
+      - "surgeon"
+      - "general surgeon"
+      - "plastic surgeon"
+      - "vascular surgeon"
+      - "hernia"
+      - "gallbladder"
+    nucc_codes:
+      - "208600000X"
+      - "208200000X"
+      - "2086S0129X"
+
+  - label: "Physical Therapy, Back & Rehab"
+    category: "Rehabilitation"
+    synonyms:
+      - "pt"
+      - "physical therapist"
+      - "rehab"
+      - "back pain"
+      - "neck pain"
+      - "chiropractor"
+      - "chiro"
+      - "pain management"
+      - "sciatica"
+    nucc_codes:
+      - "225100000X"
+      - "208100000X"
+      - "111N00000X"
+      - "208VP0014X"
+
+  - label: "Imaging & Labs"
+    category: "Diagnostics"
+    synonyms:
+      - "x-ray"
+      - "xray"
+      - "mri"
+      - "ct scan"
+      - "ultrasound"
+      - "mammogram"
+      - "radiology"
+      - "lab"
+      - "blood test"
+      - "lab work"
+    nucc_codes:
+      - "2085R0202X"
+      - "291U00000X"
+
+  - label: "Senior Care (Geriatrics)"
+    category: "Older Adults"
+    synonyms:
+      - "geriatrics"
+      - "geriatrician"
+      - "senior care"
+      - "elderly"
+      - "medicare doctor"
+    nucc_codes:
+      - "207QG0300X"
+      - "207R00000X"
+      - "207Q00000X"
+
+  - label: "Infectious Disease"
+    category: "Specialty"
+    synonyms:
+      - "infectious disease"
+      - "infections"
+      - "travel clinic"
+      - "hiv"
+      - "hepatitis"
+    nucc_codes:
+      - "207RI0200X"
+
+  - label: "Pharmacy"
+    category: "Pharmacy"
+    synonyms:
+      - "pharmacy"
+      - "pharmacist"
+      - "prescriptions"
+      - "vaccines"
+      - "flu shot"
+    nucc_codes:
+      - "333600000X"

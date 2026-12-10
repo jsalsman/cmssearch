@@ -1,0 +1,91 @@
+"""Configuration and environment helpers for the CMS NPD ingest pipeline."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def stable_int_id(namespace: str, raw_id: str) -> int:
+    """Derive a deterministic positive 53-bit integer ID safe for SQLite R*Tree and JS Number."""
+    digest = hashlib.sha256(f"{namespace}:{raw_id}".encode("utf-8")).digest()
+    # 52 bits -> range [1, 2^52], strictly positive and well below JS MAX_SAFE_INTEGER (2^53 - 1)
+    val = int.from_bytes(digest[:7], "big") & ((1 << 52) - 1)
+    return val if val > 0 else 1
+
+
+@dataclass
+class IngestConfig:
+    # Cloudflare credentials (only CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required)
+    cloudflare_account_id: str = ""
+    cloudflare_api_token: str = ""
+    cloudflare_d1_database_id: str = ""
+    cloudflare_d1_database_name: str = "cmssearch"
+    cloudflare_pages_project_name: str = "cmssearch"
+
+    # CMS NPD source
+    cms_downloads_url: str = "https://directory.cms.gov/downloads"
+    cms_manifest_url: str = ""
+
+    # GCS / local state storage
+    gcs_bucket: str = ""
+    gcs_prefix: str = "cmssearch-npd"
+    local_state_dir: Path = REPO_ROOT / "ingest" / ".local_state"
+    work_dir: Path = REPO_ROOT / "ingest" / ".sample_work"
+
+    # Reference & output paths
+    specialty_lookup_path: Path = REPO_ROOT / "ingest" / "data" / "specialty_lookup.json"
+    zcta_path: Path = REPO_ROOT / "web" / "public" / "data" / "zcta.json"
+    plans_web_out: Path = REPO_ROOT / "web" / "public" / "data" / "plans.json"
+    web_dist_dir: Path = REPO_ROOT / "web" / "dist"
+
+    # DuckDB resource bounds (tuned for 8-16 GB Cloud Run Job)
+    duckdb_memory_limit: str = "8GB"
+    duckdb_threads: int = 4
+
+    # Batching & geocoding
+    d1_batch_size: int = 200
+    d1_requests_per_second: float = 8.0
+    census_geocoder_enabled: bool = True
+    census_batch_size: int = 1000
+
+    # Runtime flags
+    sample_mode: bool = False
+    skip_pages_deploy: bool = False
+    local_d1: bool = False
+    local_d1_sqlite_path: Path | None = None
+    force: bool = False
+    pages_branch: str = "main"
+
+    @classmethod
+    def from_env(cls) -> "IngestConfig":
+        return cls(
+            cloudflare_account_id=os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip(),
+            cloudflare_api_token=os.environ.get("CLOUDFLARE_API_TOKEN", "").strip(),
+            cloudflare_d1_database_id=os.environ.get("CLOUDFLARE_D1_DATABASE_ID", "").strip(),
+            cloudflare_d1_database_name=os.environ.get("CLOUDFLARE_D1_DATABASE_NAME", "cmssearch").strip(),
+            cloudflare_pages_project_name=os.environ.get("CLOUDFLARE_PAGES_PROJECT_NAME", "cmssearch").strip(),
+            cms_downloads_url=os.environ.get(
+                "CMS_NPD_DOWNLOADS_URL", "https://directory.cms.gov/downloads"
+            ).strip(),
+            cms_manifest_url=os.environ.get("CMS_NPD_MANIFEST_URL", "").strip(),
+            gcs_bucket=os.environ.get("GCS_BUCKET", "").strip(),
+            gcs_prefix=os.environ.get("GCS_PREFIX", "cmssearch-npd").strip().strip("/"),
+            local_state_dir=Path(
+                os.environ.get("LOCAL_STATE_DIR", str(REPO_ROOT / "ingest" / ".local_state"))
+            ),
+            work_dir=Path(
+                os.environ.get("INGEST_WORK_DIR", str(REPO_ROOT / "ingest" / ".sample_work"))
+            ),
+            duckdb_memory_limit=os.environ.get("DUCKDB_MEMORY_LIMIT", "8GB").strip(),
+            duckdb_threads=int(os.environ.get("DUCKDB_THREADS", "4")),
+            d1_batch_size=int(os.environ.get("D1_BATCH_SIZE", "200")),
+            d1_requests_per_second=float(os.environ.get("D1_REQUESTS_PER_SECOND", "8.0")),
+            census_geocoder_enabled=os.environ.get("CENSUS_GEOCODER_ENABLED", "true").lower()
+            not in ("0", "false", "no"),
+            pages_branch=os.environ.get("CLOUDFLARE_PAGES_BRANCH", "main").strip(),
+        )

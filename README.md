@@ -1,0 +1,271 @@
+# CMS Provider Finder (`cmssearch`)
+
+A production-ready **Find a Doctor / Hospital** web application backed by the [CMS National Provider Directory (NPD)](https://directory.cms.gov/downloads) public use files.
+
+- **Live site**: `https://cmssearch.pages.dev` (Cloudflare Pages + Pages Functions)
+- **Database**: Cloudflare D1 (`cmssearch`) with SQLite R*Tree spatial index + FTS5 name search
+- **Ingest & Sync**: Google Cloud Run Job (Python 3.12 + DuckDB streaming `.ndjson.zst` diff pipeline)
+- **Map**: MapLibre GL JS + OpenFreeMap Liberty vector tiles (zero API keys required)
+
+---
+
+## Architecture & Repository Layout
+
+```text
+cmssearch/
+├── migrations/
+│   └── 0001_init.sql             # Cloudflare D1 schema: normalized tables, R*Tree, FTS5, covering indexes
+├── scripts/
+│   ├── build_zcta.py             # Builds static US Census ZCTA centroids -> web/public/data/zcta.json
+│   ├── specialty_thesaurus.yaml  # Git-tracked layperson/condition -> NUCC taxonomy code mappings
+│   └── build_thesaurus.py        # Builds web/public/data/specialties.json + ingest lookup + D1 SQL seed
+├── ingest/
+│   ├── Dockerfile                # Multi-stage Cloud Run Job image (Python 3.12 + DuckDB + built SPA + Wrangler)
+│   ├── requirements.txt          # Python dependencies
+│   ├── config.py                 # Zero-config defaults (D1 'cmssearch', Pages 'cmssearch') & deterministic 53-bit IDs
+│   ├── storage.py                # GCS auto-discovery (`<project>-cmssearch-state`) + local fallback
+│   ├── manifest.py               # CMS NPD manifest JSON discovery & checksum check
+│   ├── sample_data.py            # Realistic HL7 FHIR US NDH .ndjson.zst generator for --sample mode
+│   ├── geocode.py                # Persistent Parquet geocode cache + US Census Batch Geocoder + ZCTA fallback
+│   ├── transform.py              # Streaming zstd NDJSON -> DuckDB normalization & plans.json export
+│   ├── diff_and_sync.py          # D1 auto-discovery/schema bootstrap, Parquet diffing, rate-limited D1 API sync
+│   ├── pages_deploy.py           # Auto-creates/binds 'cmssearch' Pages project & deploys SPA + Pages Functions
+│   ├── main.py                   # CLI entrypoint
+│   └── tests/test_pipeline.py    # End-to-end pytest suite
+├── functions/
+│   ├── _lib/                     # Shared D1 types, Haversine math, release-date-keyed Cache-Control headers
+│   └── api/
+│       ├── bbox.ts               # GET /api/bbox (R*Tree + covering specialty/network joins + Haversine sort)
+│       ├── location/[id].ts      # GET /api/location/:id (facility details, networks/plans, practitioner roster)
+│       ├── search.ts             # GET /api/search (FTS5 name_fts prefix search with BM25 ranking)
+│       └── meta.ts               # GET /api/meta (active CMS NPD release date from release_meta)
+├── web/
+│   ├── public/
+│   │   ├── og-preview.png        # 1200x630 Open Graph / Twitter preview card image
+│   │   ├── favicon.svg           # Vector healthcare map-pin favicon (+ PNG / Apple touch icons)
+│   │   └── data/                 # Static zcta.json, specialties.json, plans.json
+│   └── src/                      # Vite + TypeScript + MapLibre GL JS SPA
+├── wrangler.toml                 # Cloudflare Pages (`cmssearch`) + D1 (`cmssearch`) configuration
+├── AGENTS.md                     # Concise architectural notes & pitfalls for humans and LLMs
+└── package.json                  # Monorepo scripts
+```
+
+---
+
+## 1. Initial Deployment on Google Cloud Run Jobs (Zero Extra Env Vars)
+
+The Cloud Run Job is designed to bootstrap **everything** from scratch using **only** your two existing Google Cloud Secret Manager secrets — no extra environment variables or manual Cloudflare setup required:
+
+| Container Env Var | Secret Manager Secret | Version |
+| --- | --- | --- |
+| `CLOUDFLARE_API_TOKEN` | `cf-api-token` | `latest` |
+| `CLOUDFLARE_ACCOUNT_ID` | `cf-account-id` | `latest` |
+
+### Required Cloudflare API Token Permissions (`cf-api-token`)
+
+Ensure your `cf-api-token` secret has these two Account-level permissions:
+
+| Scope | Resource | Permission | Purpose |
+| --- | --- | --- | --- |
+| Account | **D1** | **Edit** | Auto-create/locate `cmssearch` D1 database, bootstrap schema, apply batched SQL diffs |
+| Account | **Cloudflare Pages** | **Edit** | Auto-create/bind `cmssearch` Pages project and deploy `web/dist` + `functions/` to `cmssearch.pages.dev` |
+
+### What Happens Automatically on the First Cloud Run Job Execution
+
+1. **D1 Bootstrap**: Looks up Cloudflare D1 database `cmssearch` by name (creates it if absent) and idempotently applies `migrations/0001_init.sql`.
+2. **State & Diff Check**: Checks the CMS NPD manifest at `https://directory.cms.gov/downloads`. If the Cloud Run service account has GCS access, it automatically uses (or creates) `gs://<your-gcp-project-id>-cmssearch-state` for Parquet snapshots and the geocode cache; otherwise it falls back cleanly to checking `release_meta` directly in D1 so unchanged releases still exit `0` with no extra setup.
+3. **Stream & Sync**: Streams the `.ndjson.zst` files through memory-bounded DuckDB, geocodes missing addresses via US Census Batch Geocoder + ZCTA fallback, diffs against the prior snapshot, applies batched upserts/deletes to D1, and updates `release_meta` last.
+4. **Cloudflare Pages Deploy**: Ensures the `cmssearch` Cloudflare Pages project exists with its `DB -> cmssearch` D1 binding configured, copies the fresh `plans.json` and `release_meta.json`, and runs `wrangler pages deploy` to publish both the SPA (including OG/Twitter card assets & favicons) and all `/api/*` Pages Functions live at `https://cmssearch.pages.dev`.
+
+### Option A: Deploy via `gcloud` CLI
+
+```bash
+export GCP_PROJECT_ID="$(gcloud config get-value project)"
+export GCP_REGION="us-central1"
+
+# 1. Enable Cloud Run, Artifact Registry, Cloud Build, and Cloud Scheduler (one-time)
+gcloud services enable \
+  run.googleapis.com \
+  cloudbuild.googleapis.com \
+  artifactregistry.googleapis.com \
+  cloudscheduler.googleapis.com \
+  secretmanager.googleapis.com \
+  --project="$GCP_PROJECT_ID"
+
+# 2. Create an Artifact Registry repository (one-time)
+gcloud artifacts repositories create cmssearch \
+  --repository-format=docker \
+  --location="$GCP_REGION" \
+  --project="$GCP_PROJECT_ID"
+
+# 3. Build and push the container image from the repo root
+export IMAGE_URI="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/cmssearch/ingest:latest"
+gcloud builds submit \
+  --project="$GCP_PROJECT_ID" \
+  --tag="$IMAGE_URI" \
+  --file=ingest/Dockerfile \
+  .
+
+# 4. Deploy the Cloud Run Job with ONLY your two existing secrets
+gcloud run jobs deploy cmssearch-npd-ingest \
+  --project="$GCP_PROJECT_ID" \
+  --region="$GCP_REGION" \
+  --image="$IMAGE_URI" \
+  --cpu=4 \
+  --memory=16Gi \
+  --task-timeout=3600s \
+  --max-retries=1 \
+  --set-secrets="CLOUDFLARE_API_TOKEN=cf-api-token:latest,CLOUDFLARE_ACCOUNT_ID=cf-account-id:latest"
+
+# 5. Trigger the initial deployment & ingest run now
+gcloud run jobs execute cmssearch-npd-ingest \
+  --project="$GCP_PROJECT_ID" \
+  --region="$GCP_REGION" \
+  --wait
+```
+
+> **Quick sanity test on Cloud Run before ingesting the full 2.9 GB release:**
+> You can test the full end-to-end Cloud Run -> Cloudflare D1 -> `cmssearch.pages.dev` pipeline in ~20 seconds by passing `--args="--sample,--force"` on a one-off execution:
+> ```bash
+> gcloud run jobs execute cmssearch-npd-ingest \
+>   --region="$GCP_REGION" \
+>   --args="--sample,--force" \
+>   --wait
+> ```
+> Then execute normally (without `--args`) to ingest the full live CMS NPD release!
+
+### Option B: Deploy via Google Cloud Console UI
+
+1. Build & push the image once using step 3 above (or connect this GitHub repo to Cloud Build targeting `ingest/Dockerfile`).
+2. Open **Cloud Run -> Jobs -> Create Job**:
+   - **Container image URL**: `<region>-docker.pkg.dev/<project-id>/cmssearch/ingest:latest`
+   - **Job name**: `cmssearch-npd-ingest`
+   - **Capacity**: `16 GiB` memory, `4` vCPU, **Task timeout**: `3600` seconds, **Max retries**: `1`
+   - **Variables & Secrets -> Reference a secret** (only these two entries):
+     - `CLOUDFLARE_API_TOKEN` -> Secret `cf-api-token`, Version `latest`
+     - `CLOUDFLARE_ACCOUNT_ID` -> Secret `cf-account-id`, Version `latest`
+3. Click **Create** and then **Execute** to run the initial bootstrap and publish `https://cmssearch.pages.dev`.
+
+### Schedule Daily Manifest Checks (Cloud Scheduler)
+
+```bash
+export PROJECT_NUMBER="$(gcloud projects describe "$GCP_PROJECT_ID" --format='value(projectNumber)')"
+export DEFAULT_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+
+# Allow the scheduler to invoke the Cloud Run Job
+gcloud run jobs add-iam-policy-binding cmssearch-npd-ingest \
+  --project="$GCP_PROJECT_ID" \
+  --region="$GCP_REGION" \
+  --member="serviceAccount:${DEFAULT_SA}" \
+  --role="roles/run.invoker"
+
+# Check CMS NPD daily at 07:00 Eastern (exits cleanly with status 0 in seconds when unchanged)
+gcloud scheduler jobs create http cmssearch-npd-daily \
+  --project="$GCP_PROJECT_ID" \
+  --location="$GCP_REGION" \
+  --schedule="0 7 * * *" \
+  --time-zone="America/New_York" \
+  --uri="https://${GCP_REGION}-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/${GCP_PROJECT_ID}/jobs/cmssearch-npd-ingest:run" \
+  --http-method=POST \
+  --oauth-service-account-email="$DEFAULT_SA"
+```
+
+*(Optional)* If you want persistent GCS Parquet diffs & geocoding cache under a custom bucket name instead of the auto-created `gs://<project-id>-cmssearch-state`, grant `roles/storage.objectAdmin` to your Cloud Run Job service account or pass `GCS_BUCKET=<your-bucket>`.
+
+---
+
+## 2. Local Development Quickstart
+
+### Prerequisites
+
+- Node.js 22+ and npm
+- Python 3.12+
+
+### Run Locally with Sample Data
+
+```bash
+# 1. Install dependencies
+npm install
+npm --prefix web install
+python3 -m pip install -r ingest/requirements.txt
+
+# 2. Build static reference data (ZCTA centroids + NUCC specialty thesaurus)
+npm run refdata
+
+# 3. Apply D1 schema migration locally
+npm run db:migrate:local
+
+# 4. Run sample ingest (streams sample .ndjson.zst -> DuckDB -> local D1 SQLite + web/public/data/plans.json)
+npm run ingest:sample
+
+# 5. Build the SPA
+npm run build:web
+
+# 6. Start Cloudflare Pages Functions + static SPA locally on http://localhost:8788
+npm run dev:pages
+```
+
+### Tests & Typechecking
+
+```bash
+# Typecheck Cloudflare Pages Functions + Vite SPA
+npm run typecheck
+
+# Run Python ingest, diffing, geocoding, and EXPLAIN QUERY PLAN tests
+python3 -m pytest ingest/tests/test_pipeline.py -v
+```
+
+---
+
+## 3. Verify D1 Query Plans (`EXPLAIN QUERY PLAN`)
+
+```bash
+# Base bounding-box query
+npx wrangler d1 execute cmssearch --local --command "
+EXPLAIN QUERY PLAN
+SELECT l.id, l.name, l.lat, l.lon
+FROM locations_rtree rt
+JOIN locations l ON l.id = rt.id
+WHERE rt.min_lat >= 42.2 AND rt.max_lat <= 42.5
+  AND rt.min_lon >= -71.3 AND rt.max_lon <= -70.9
+LIMIT 401;
+"
+
+# Bounding-box + specialty_ids + network_ids
+npx wrangler d1 execute cmssearch --local --command "
+EXPLAIN QUERY PLAN
+SELECT l.id, l.name, l.lat, l.lon
+FROM locations_rtree rt
+JOIN locations l ON l.id = rt.id
+WHERE rt.min_lat >= 42.2 AND rt.max_lat <= 42.5
+  AND rt.min_lon >= -71.3 AND rt.max_lon <= -70.9
+  AND EXISTS (SELECT 1 FROM location_specialties ls WHERE ls.specialty_id IN (6, 7) AND ls.location_id = l.id)
+  AND EXISTS (SELECT 1 FROM location_networks ln WHERE ln.network_id IN (1, 2) AND ln.location_id = l.id)
+LIMIT 401;
+"
+```
+
+Expected query plan stages (zero full table scans, zero temp B-trees):
+- `SCAN rt VIRTUAL TABLE INDEX 2:D0B1D2B3` (`locations_rtree`)
+- `SEARCH l USING INTEGER PRIMARY KEY (rowid=?)`
+- `SEARCH ls EXISTS USING COVERING INDEX sqlite_autoindex_location_specialties_1 (location_id=? AND specialty_id=?)`
+- `SEARCH ln EXISTS USING COVERING INDEX sqlite_autoindex_location_networks_1 (location_id=? AND network_id=?)`
+
+---
+
+## 4. Optional Manual Deployment via Wrangler CLI
+
+If you want to push a frontend or API-only update from your workstation without running the Cloud Run ingest job:
+
+```bash
+npx wrangler login
+npm run build:web
+npx wrangler pages deploy web/dist --project-name=cmssearch --branch=main
+```
+
+---
+
+## Data Attribution & Disclaimers
+
+- **Provider Data**: [CMS National Provider Directory (NPD)](https://directory.cms.gov/downloads) public use files (HL7 FHIR US NDH). Network data in the CMS NPD preview release is partial; always confirm in-network coverage directly with the provider or insurer.
+- **Map & Vector Tiles**: Map data &copy; [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors; vector tiles by [OpenFreeMap](https://openfreemap.org).

@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CMS Provider Finder — Find a Doctor or Hospital Nationwide</title>
+    <meta
+      name="description"
+      content="Search doctors, specialists, clinics, and hospitals nationwide using the CMS National Provider Directory (NPD) with interactive map search, layperson specialty lookup, and optional insurance network filters."
+    />
+    <meta name="theme-color" content="#0d6e6e" />
+    <link rel="canonical" href="https://cmssearch.pages.dev/" />
+
+    <!-- Favicons -->
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="CMS Provider Finder" />
+    <meta property="og:url" content="https://cmssearch.pages.dev/" />
+    <meta property="og:title" content="CMS Provider Finder — Find a Doctor or Hospital Nationwide" />
+    <meta
+      property="og:description"
+      content="Interactive map search for doctors, specialists, clinics, and hospitals backed by the CMS National Provider Directory (NPD)."
+    />
+    <meta property="og:image" content="https://cmssearch.pages.dev/og-preview.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="CMS Provider Finder interactive map showing clustered healthcare facilities and search filters"
+    />
+
+    <!-- Twitter / X Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="CMS Provider Finder — Find a Doctor or Hospital Nationwide" />
+    <meta
+      name="twitter:description"
+      content="Interactive map search for doctors, specialists, clinics, and hospitals backed by the CMS National Provider Directory (NPD)."
+    />
+    <meta name="twitter:image" content="https://cmssearch.pages.dev/og-preview.png" />
+    <meta
+      name="twitter:image:alt"
+      content="CMS Provider Finder interactive map showing clustered healthcare facilities and search filters"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar" role="banner">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2v20M2 12h20" />
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <h1>CMS Provider Finder</h1>
+            <span class="brand-subtitle">National Provider Directory (NPD)</span>
+          </div>
+        </div>
+
+        <div class="name-search-wrap" id="name-search-wrap">
+          <label for="name-search-input" class="sr-only">Search by doctor or hospital name</label>
+          <svg class="input-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="11" cy="11" r="8" />
+            <path d="m21 21-4.3-4.3" />
+          </svg>
+          <input
+            id="name-search-input"
+            type="search"
+            placeholder="Search doctor, clinic, or hospital name..."
+            autocomplete="off"
+            aria-autocomplete="list"
+            aria-controls="name-search-results"
+          />
+          <div id="name-search-results" class="dropdown-menu hidden" role="listbox"></div>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="toggle-sidebar-btn" type="button" class="btn-ghost mobile-only" aria-expanded="true">
+            Filters
+          </button>
+          <button id="copy-link-btn" type="button" class="btn-ghost" title="Copy shareable link with current filters and map view">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+            </svg>
+            <span>Share view</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <aside id="sidebar" class="sidebar" aria-label="Search filters and facility results">
+          <section class="filters-panel">
+            <!-- ZIP / City + Radius -->
+            <div class="field-group">
+              <label for="zip-input" class="field-label">Location (ZIP code or city)</label>
+              <div class="zip-row">
+                <div class="autocomplete-wrap">
+                  <input
+                    id="zip-input"
+                    type="text"
+                    placeholder="e.g. 02114 or Boston"
+                    autocomplete="off"
+                    aria-autocomplete="list"
+                    aria-controls="zip-dropdown"
+                  />
+                  <button id="zip-clear-btn" type="button" class="input-clear hidden" aria-label="Clear location">&times;</button>
+                  <div id="zip-dropdown" class="dropdown-menu hidden" role="listbox"></div>
+                </div>
+                <label for="radius-select" class="sr-only">Search radius</label>
+                <select id="radius-select" class="radius-select" aria-label="Distance radius">
+                  <option value="5">5 mi</option>
+                  <option value="10">10 mi</option>
+                  <option value="25" selected>25 mi</option>
+                  <option value="50">50 mi</option>
+                  <option value="0">Any</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- Specialty Thesaurus Typeahead -->
+            <div class="field-group">
+              <label for="specialty-input" class="field-label">Specialty or care need</label>
+              <div class="autocomplete-wrap">
+                <input
+                  id="specialty-input"
+                  type="text"
+                  placeholder="e.g. eye doctor, primary care, heart..."
+                  autocomplete="off"
+                  aria-autocomplete="list"
+                  aria-controls="specialty-dropdown"
+                />
+                <button id="specialty-clear-btn" type="button" class="input-clear hidden" aria-label="Clear specialty">&times;</button>
+                <div id="specialty-dropdown" class="dropdown-menu hidden" role="listbox"></div>
+              </div>
+              <div id="specialty-chip-row" class="chip-row hidden"></div>
+            </div>
+
+            <!-- Optional Insurance Plan / Network Typeahead -->
+            <div class="field-group">
+              <div class="label-row">
+                <label for="plan-input" class="field-label">Insurance plan or network</label>
+                <span class="optional-tag">Optional</span>
+              </div>
+              <div class="autocomplete-wrap">
+                <input
+                  id="plan-input"
+                  type="text"
+                  placeholder="e.g. BlueCard PPO, Medicare, Aetna..."
+                  autocomplete="off"
+                  aria-autocomplete="list"
+                  aria-controls="plan-dropdown"
+                />
+                <button id="plan-clear-btn" type="button" class="input-clear hidden" aria-label="Clear insurance filter">&times;</button>
+                <div id="plan-dropdown" class="dropdown-menu hidden" role="listbox"></div>
+              </div>
+              <div id="plan-chip-row" class="chip-row hidden"></div>
+              <p class="inline-disclaimer" role="note">
+                CMS NPD preview network data is partial. Always confirm in-network status directly with the provider or your insurer before scheduling care.
+              </p>
+            </div>
+
+            <!-- Provider Type + Accepting New Patients -->
+            <div class="field-group compact-filters">
+              <div class="segmented" role="radiogroup" aria-label="Provider type">
+                <button type="button" class="seg-btn active" data-provider-type="all" aria-checked="true" role="radio">All</button>
+                <button type="button" class="seg-btn" data-provider-type="organization" aria-checked="false" role="radio">Hospitals &amp; Clinics</button>
+                <button type="button" class="seg-btn" data-provider-type="individual" aria-checked="false" role="radio">Individual</button>
+              </div>
+              <label class="checkbox-pill" for="accepting-checkbox">
+                <input id="accepting-checkbox" type="checkbox" />
+                <span>Accepting new patients</span>
+              </label>
+            </div>
+
+            <div class="filters-footer">
+              <span id="results-summary" class="results-summary">Loading map area...</span>
+              <button id="reset-filters-btn" type="button" class="btn-link hidden">Reset filters</button>
+            </div>
+          </section>
+
+          <section class="results-list-wrap" aria-label="Facilities in current map view">
+            <div id="truncated-banner" class="truncated-banner hidden" role="status">
+              Showing first <span id="truncated-count">400</span> facilities in this area. Zoom in or filter to see more.
+            </div>
+            <ul id="results-list" class="results-list"></ul>
+          </section>
+        </aside>
+
+        <main class="map-stage" aria-label="Interactive provider map">
+          <div id="map" class="map-canvas"></div>
+
+          <div class="map-floating-top">
+            <button id="search-area-btn" type="button" class="search-area-btn">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+              <span>Search this area</span>
+            </button>
+          </div>
+
+          <div class="map-legend" aria-label="Map legend">
+            <span class="legend-item"><i class="dot dot-org"></i> Hospital / Clinic</span>
+            <span class="legend-item"><i class="dot dot-ind"></i> Individual Practice</span>
+            <span class="legend-item"><i class="dot dot-cluster"></i> Cluster</span>
+          </div>
+
+          <!-- Facility Detail Side Drawer -->
+          <section
+            id="facility-drawer"
+            class="facility-drawer hidden"
+            aria-label="Facility details"
+            aria-hidden="true"
+          >
+            <div class="drawer-header">
+              <div class="drawer-title-wrap">
+                <span id="drawer-type-badge" class="badge"></span>
+                <h2 id="drawer-title"></h2>
+                <p id="drawer-org" class="drawer-org"></p>
+              </div>
+              <button id="drawer-close-btn" type="button" class="drawer-close" aria-label="Close facility details">&times;</button>
+            </div>
+            <div id="drawer-body" class="drawer-body"></div>
+          </section>
+        </main>
+      </div>
+
+      <footer class="app-footer" role="contentinfo">
+        <div class="footer-left">
+          <span id="meta-release">CMS NPD Release: loading...</span>
+          <span class="footer-sep" aria-hidden="true">&middot;</span>
+          <a href="https://directory.cms.gov/downloads" target="_blank" rel="noopener noreferrer">CMS NPD Public Use Files</a>
+        </div>
+        <div class="footer-right">
+          Map data &copy;
+          <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>
+          contributors &middot; Vector tiles by
+          <a href="https://openfreemap.org" target="_blank" rel="noopener noreferrer">OpenFreeMap</a>
+        </div>
+      </footer>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
