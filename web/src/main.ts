@@ -357,7 +357,7 @@ async function bootstrap(): Promise<void> {
       renderResultsList(resp.pins);
 
       if (resp.release_date && resp.release_date !== "unseeded") {
-        setApiReleaseVersion(resp.release_date);
+        setApiReleaseVersion(resp.release_date, resp.manifest_hash);
         metaReleaseEl.textContent = `CMS NPD Release: ${resp.release_date}`;
       }
 

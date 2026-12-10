@@ -8,9 +8,10 @@ import type {
 let activeApiVersion = "";
 
 export function setApiReleaseVersion(releaseDate: string, manifestHash = ""): void {
+  if (!releaseDate || releaseDate === "unseeded") return;
   if (manifestHash) {
     activeApiVersion = `${releaseDate}-${manifestHash.slice(0, 12)}`;
-  } else if (releaseDate && releaseDate !== "unseeded") {
+  } else if (!activeApiVersion.startsWith(`${releaseDate}-`)) {
     activeApiVersion = releaseDate;
   }
 }

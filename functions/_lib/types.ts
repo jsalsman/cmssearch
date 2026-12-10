@@ -34,6 +34,7 @@ export interface BboxResponse {
   truncated: boolean;
   limit: number;
   release_date: string;
+  manifest_hash?: string;
 }
 
 export interface PractitionerSummary {

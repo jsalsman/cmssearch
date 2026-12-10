@@ -148,6 +148,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
           truncated: false,
           limit,
           release_date: meta.release_date,
+          manifest_hash: meta.manifest_hash,
         };
         return jsonResponse(empty, meta, {
           sMaxAge: 86400,
@@ -295,21 +296,9 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
 
       filtered.sort((a, b) => a.exactMiles - b.exactMiles);
 
-      // Compute truncated accurately AFTER exact Haversine radius filtering
-      if (hasRadius && radiusMiles !== null) {
-        const lastRawWithinRadius =
-          hitSqlLimit &&
-          workingRows.length > 0 &&
-          haversineMiles(
-            originLat,
-            originLon,
-            workingRows[workingRows.length - 1].lat,
-            workingRows[workingRows.length - 1].lon,
-          ) <= radiusMiles;
-        truncated = filtered.length > limit || lastRawWithinRadius;
-      } else {
-        truncated = hitSqlLimit || filtered.length > limit;
-      }
+      // Keep truncated conservative whenever SQL hit its cap (approximate equirectangular
+      // ordering cannot prove omitted rows lie outside exact Haversine radius), and exact otherwise.
+      truncated = hitSqlLimit || filtered.length > limit;
 
       pins = filtered.slice(0, limit).map(({ pin, exactMiles }) => ({
         ...pin,
@@ -326,6 +315,7 @@ export const onRequestGet: PagesFunction<Env> = async (context) => {
       truncated,
       limit,
       release_date: meta.release_date,
+      manifest_hash: meta.manifest_hash,
     };
 
     return jsonResponse(response, meta, {
