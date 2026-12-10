@@ -1048,3 +1048,40 @@ def test_pieced_initial_load_spans_runs_then_completes(tmp_path: Path, monkeypat
     # Nothing pending and D1 matches the release: the next run is a no-op.
     assert run_pipeline(args) == 0
     assert counts()[0] == 20
+
+
+def test_pieced_load_retries_failed_first_pages_deploy(tmp_path: Path, monkeypatch) -> None:
+    """A Pages deploy failure after piece 1 must not advance the piece; the next run redeploys it."""
+    import pytest
+
+    import ingest.main as main_mod
+
+    state_dir = tmp_path / "state"
+    db_path = tmp_path / "pieces_pages.sqlite"
+    _init_sqlite_from_migration(db_path)
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setenv("INGEST_INITIAL_LOAD_PIECES", "3")
+    args = parse_args(["--sample", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-02"])
+    pending_path = state_dir / "state" / "pending_load.json"
+
+    def boom(**_kwargs):
+        raise RuntimeError("pages down")
+
+    monkeypatch.setattr(main_mod, "deploy_cloudflare_pages", boom)
+    with pytest.raises(RuntimeError):
+        run_pipeline(args)
+    pending = json.loads(pending_path.read_text())
+    assert pending["next_piece"] == 0 and not pending.get("pages_deployed")
+
+    deploys: list[str] = []
+    monkeypatch.setattr(
+        main_mod, "deploy_cloudflare_pages", lambda **kw: deploys.append(kw["manifest"].manifest_hash) or {}
+    )
+    monkeypatch.setattr(main_mod, "mark_pages_deployed_in_d1", lambda **_kw: None)
+    assert run_pipeline(args) == 0
+    pending = json.loads(pending_path.read_text())
+    assert pending["next_piece"] == 1 and pending["pages_deployed"] is True
+    assert run_pipeline(args) == 0  # piece 2: no redeploy
+    assert run_pipeline(args) == 0  # piece 3: final deploy
+    assert len(deploys) == 2 and not pending_path.exists()

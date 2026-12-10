@@ -128,7 +128,14 @@ def piece_manifest_hash(manifest_hash: str, piece: int, pieces: int) -> str:
     return hashlib.sha256(f"{manifest_hash}|piece {piece + 1}/{pieces}".encode("utf-8")).hexdigest()
 
 
-def build_piece_snapshot(full_dir: Path, out_dir: Path, piece: int, pieces: int) -> Path:
+def build_piece_snapshot(
+    full_dir: Path,
+    out_dir: Path,
+    piece: int,
+    pieces: int,
+    memory_limit: str = "6GB",
+    temp_dir: Path | None = None,
+) -> Path:
     """Write the cumulative snapshot for `piece` (0-based) of `pieces` into `out_dir` and return it."""
     if not 0 <= piece < pieces:
         raise ValueError(f"piece {piece} out of range for {pieces} pieces")
@@ -142,6 +149,12 @@ def build_piece_snapshot(full_dir: Path, out_dir: Path, piece: int, pieces: int)
     names = {p.stem for p in full_dir.glob("*.parquet")}
     con = duckdb.connect(":memory:")
     try:
+        # Same bounds as transform/diff: the full snapshot already sits on Cloud Run's in-memory /tmp.
+        con.execute(f"SET memory_limit = '{memory_limit}';")
+        con.execute("SET preserve_insertion_order = false;")
+        if temp_dir is not None:
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            con.execute(f"SET temp_directory = '{temp_dir.as_posix()}';")
         _create_location_groups(con, src, pieces)
         con.execute(f"CREATE TEMP VIEW L AS SELECT id, org_id FROM G WHERE grp <= {piece};")
         fmt = {t: src(t) for t in _PIECE_FILTERS}

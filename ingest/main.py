@@ -120,7 +120,14 @@ def _run_pending_piece(pending: dict[str, Any], full_dir: Path, config: IngestCo
     if final:
         sync_dir, sync_manifest = full_dir, manifest
     else:
-        sync_dir = build_piece_snapshot(full_dir, config.work_dir / "piece_snapshot", piece, pieces)
+        sync_dir = build_piece_snapshot(
+            full_dir,
+            config.work_dir / "piece_snapshot",
+            piece,
+            pieces,
+            memory_limit=config.duckdb_memory_limit,
+            temp_dir=config.work_dir / "duckdb_piece_tmp",
+        )
         sync_manifest = ReleaseManifest(
             release_date=manifest.release_date,
             manifest_hash=piece_manifest_hash(manifest.manifest_hash, piece, pieces),
@@ -139,12 +146,14 @@ def _run_pending_piece(pending: dict[str, Any], full_dir: Path, config: IngestCo
         return 0
 
     if not final:
+        pages_summary: dict[str, Any] = {"skipped": True, "reason": "already deployed for this load"}
+        if not pending.get("pages_deployed"):
+            # Publish this release's plans.json / region view now; D1 fills in over the next runs.
+            # Advance the piece only after this succeeds, so a failed deploy is retried next run.
+            pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
+        pending["pages_deployed"] = True
         pending["next_piece"] = piece + 1
         store.write_json(PENDING_LOAD_PATH, pending)
-        pages_summary: dict[str, Any] = {"skipped": True, "reason": "deployed with piece 1"}
-        if piece == 0:
-            # Publish this release's plans.json / region view now; D1 fills in over the next runs.
-            pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
         logger.info(
             "Piece %d of %d synced; %d piece(s) left for the next run(s).\n%s",
             piece + 1,
