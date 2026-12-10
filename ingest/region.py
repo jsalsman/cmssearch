@@ -75,8 +75,16 @@ def resolve_region_scope(
     timeout_s: float = 60.0,
 ) -> RegionScope:
     """Build the configured scope; raises if a configured county cannot be resolved (never silently national)."""
-    counties = tuple(sorted({c.zfill(5) for c in _parse_list(county_fips_raw)}))
-    zips = {z.zfill(5)[:5] for z in _parse_list(zip5_raw) if z.isdigit()}
+    county_tokens = _parse_list(county_fips_raw)
+    zip_tokens = _parse_list(zip5_raw)
+    bad_counties = [c for c in county_tokens if not re.fullmatch(r"\d{1,5}", c)]
+    # 5-digit ZIPs, ZIP+4 (trimmed), or leading-zero-stripped ZIPs such as 2114 (spreadsheet damage).
+    bad_zips = [z for z in zip_tokens if not re.fullmatch(r"\d{3,5}(-\d{4})?", z)]
+    if bad_counties or bad_zips:
+        # Never fall back to a nationwide load because a configured filter was malformed.
+        raise ValueError(f"Invalid region filter tokens: counties={bad_counties} zips={bad_zips}")
+    counties = tuple(sorted({c.zfill(5) for c in county_tokens}))
+    zips = {z.split("-", 1)[0].zfill(5) for z in zip_tokens}
     labels: list[str] = []
 
     if counties:

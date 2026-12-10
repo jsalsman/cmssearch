@@ -275,7 +275,13 @@ def _populate_duckdb_rows(
     return total
 
 
-_RTREE_ROW_COLUMNS = (("id", "id", "BIGINT"), ("min_lat", "lat", "DOUBLE"), ("min_lon", "lon", "DOUBLE"))
+_RTREE_ROW_COLUMNS = (
+    ("id", "id", "BIGINT"),
+    ("min_lat", "min_lat", "DOUBLE"),
+    ("max_lat", "max_lat", "DOUBLE"),
+    ("min_lon", "min_lon", "DOUBLE"),
+    ("max_lon", "max_lon", "DOUBLE"),
+)
 _FTS_ROW_COLUMNS = (("rowid", "location_id", "BIGINT"),) + tuple(
     (col, col, "VARCHAR") for col in FTS_SPEC.columns[1:]
 )
@@ -1052,14 +1058,20 @@ def apply_diff_to_d1(
 
             # Phase 4: R*Tree upserts for new/updated locations
             if prev_snapshot_dir is None and new_loc_parquet.exists():
-                # Reconcile/resume: only rows missing from D1's R*Tree or whose point moved (float32 slack).
+                # Reconcile/resume: skip a row only when D1's stored box still contains the exact point.
+                # SQLite's R*Tree rounds float32 bounds outward, so an unmoved point always passes; any
+                # move outside the stored box (however small) is rewritten. The width cap rejects boxes
+                # that are not a single point's float32 rounding.
                 loc_cols = ", ".join(f"l.{c}" for c in loc_spec.columns)
                 loc_upsert_cur = duck_con.execute(
                     f"""
                     SELECT {loc_cols} FROM read_parquet('{new_loc_parquet.as_posix()}') l
                     WHERE NOT EXISTS (
                         SELECT 1 FROM _d1_rtree_rows r
-                        WHERE r.id = l.id AND abs(r.lat - l.lat) < 1e-4 AND abs(r.lon - l.lon) < 1e-4
+                        WHERE r.id = l.id
+                          AND r.min_lat <= l.lat AND l.lat <= r.max_lat
+                          AND r.min_lon <= l.lon AND l.lon <= r.max_lon
+                          AND r.max_lat - r.min_lat < 1e-4 AND r.max_lon - r.min_lon < 1e-4
                     )
                     """
                 )

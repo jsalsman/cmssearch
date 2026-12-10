@@ -940,6 +940,11 @@ def test_resumed_reconcile_skips_rows_d1_already_holds(tmp_path: Path, monkeypat
                 )
             # One genuinely changed row must still be written.
             con.execute("UPDATE locations SET name = 'Stale Name' WHERE fhir_id = 'loc-boston-eye';")
+            # A stale R*Tree point only 5e-5 degrees off must still be rewritten (not float32 slack).
+            con.execute(
+                "UPDATE locations_rtree SET min_lat = min_lat + 5e-5, max_lat = max_lat + 5e-5 "
+                "WHERE id = (SELECT id FROM locations WHERE fhir_id = 'loc-boston-eye');"
+            )
             con.execute("DELETE FROM _writes;")
             con.execute("UPDATE release_meta SET sync_in_progress = 1 WHERE id = 1;")
     finally:
@@ -949,7 +954,7 @@ def test_resumed_reconcile_skips_rows_d1_already_holds(tmp_path: Path, monkeypat
     cfg.local_d1 = True
     cfg.local_d1_sqlite_path = db_path
     summary = apply_diff_to_d1(snap, None, ReleaseManifest(release_date="2026-12-02", manifest_hash="same"), cfg)
-    assert summary["locations_rtree"]["upserts"] == 0
+    assert summary["locations_rtree"]["upserts"] == 1
     assert summary["name_fts"]["upserts"] == 0
 
     con = sqlite3.connect(str(db_path))
@@ -982,3 +987,18 @@ def test_paused_d1_sync_exits_zero_without_vouching_for_snapshot(tmp_path: Path,
     assert run_pipeline(args) == 0
     assert not (state_dir / "state" / "d1_manifest.json").exists()
     assert not (state_dir / "state" / "last_manifest.json").exists()
+
+
+def test_region_scope_rejects_malformed_filters() -> None:
+    """A malformed filter must fail loudly rather than resolve to an inactive (nationwide) scope."""
+    import pytest
+
+    from ingest.region import resolve_region_scope
+
+    scope = resolve_region_scope("", "94043-1234, 2114")
+    assert scope.active and scope.zip5s == frozenset({"94043", "02114"})
+    for bad in ("Mountain View", "94043x", "940431234"):
+        with pytest.raises(ValueError):
+            resolve_region_scope("", bad)
+    with pytest.raises(ValueError):
+        resolve_region_scope("Santa Clara", "")
