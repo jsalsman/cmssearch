@@ -13,12 +13,17 @@ from scripts.build_zcta import build_zcta
 
 
 def _init_sqlite_from_migration(db_path: Path) -> None:
-    schema_sql = (REPO_ROOT / "migrations" / "0001_init.sql").read_text(encoding="utf-8")
     con = sqlite3.connect(str(db_path))
     try:
-        con.executescript(schema_sql)
+        for mig in sorted((REPO_ROOT / "migrations").glob("*.sql")):
+            con.executescript(mig.read_text(encoding="utf-8"))
     finally:
         con.close()
+
+
+def _latest_snapshot_dir(state_dir: Path) -> Path:
+    d1_state = json.loads((state_dir / "state" / "d1_manifest.json").read_text(encoding="utf-8"))
+    return state_dir / d1_state["snapshot_prefix"]
 
 
 def test_reference_builders(tmp_path: Path) -> None:
@@ -197,7 +202,7 @@ def test_parent_updates_preserve_foreign_key_children(tmp_path: Path, monkeypatc
     )
     assert run_pipeline(args_v1) == 0
 
-    prev_snap = state_dir / "snapshots" / "latest"
+    prev_snap = _latest_snapshot_dir(state_dir)
     new_snap = tmp_path / "mutated_snap"
     new_snap.mkdir()
     for p in prev_snap.glob("*.parquet"):
@@ -270,7 +275,7 @@ def test_reconcile_without_prior_snapshot_deletes_removed_rows(tmp_path: Path, m
     )
     assert run_pipeline(args_v1) == 0
 
-    prev_snap = state_dir / "snapshots" / "latest"
+    prev_snap = _latest_snapshot_dir(state_dir)
     new_snap = tmp_path / "pruned_snap"
     new_snap.mkdir()
     for p in prev_snap.glob("*.parquet"):
@@ -386,7 +391,7 @@ def test_incomplete_manifest_rejected_before_transform(tmp_path: Path) -> None:
     partial_manifest = ReleaseManifest(
         release_date="2026-12-02",
         manifest_hash="partial",
-        files={"01-Organization": ReleaseFile(name="01-Organization.ndjson.zst", url="https://example.invalid/org.zst")},
+        files={"01-Organization": [ReleaseFile(name="01-Organization.ndjson.zst", url="https://example.invalid/org.zst")]},
     )
     cfg = IngestConfig.from_env()
     cfg.work_dir = tmp_path / "work"
@@ -475,8 +480,8 @@ def test_specialties_seed_sql_preserves_location_specialties_with_fk_on(tmp_path
         con.close()
 
 
-def test_interrupted_sync_marker_forces_full_reconciliation(tmp_path: Path, monkeypatch) -> None:
-    """If sync_in_progress=1 was left by an interrupted A->B sync while manifest_hash still shows A, C reconciles against D1."""
+def test_interrupted_sync_and_ghost_fts_rtree_reconciliation(tmp_path: Path, monkeypatch) -> None:
+    """Interrupted sync (sync_in_progress=1) purges partial rows AND orphaned ghost FTS/R*Tree entries directly."""
     state_dir = tmp_path / "state"
     work_dir = tmp_path / "work"
     db_path = tmp_path / "interrupted_sync.sqlite"
@@ -488,7 +493,7 @@ def test_interrupted_sync_marker_forces_full_reconciliation(tmp_path: Path, monk
     args_a = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-01"])
     assert run_pipeline(args_a) == 0
 
-    # Simulate partial B write committed BEFORE crash (manifest_hash still equals A, but sync_in_progress=1)
+    # Simulate partial B write + an orphaned ghost FTS5/R*Tree row whose parent location was already deleted
     con = sqlite3.connect(str(db_path))
     try:
         with con:
@@ -498,23 +503,197 @@ def test_interrupted_sync_marker_forces_full_reconciliation(tmp_path: Path, monk
                 "VALUES (888888888, 'loc-partial-b', 'Partial B Clinic', '2 Main St', 'Boston', 'MA', '02114', '', 42.36, -71.06, 'org-partial-b');"
             )
             con.execute("INSERT INTO locations_rtree (id, min_lat, max_lat, min_lon, max_lon) VALUES (888888888, 42.36, 42.36, -71.06, -71.06);")
+            # Orphaned ghost row (777777777 is NOT in locations, only in name_fts and locations_rtree)
+            con.execute("INSERT INTO locations_rtree (id, min_lat, max_lat, min_lon, max_lon) VALUES (777777777, 42.35, 42.35, -71.05, -71.05);")
+            con.execute(
+                "INSERT INTO name_fts (rowid, location_id, org_name, location_name, practitioner_names, city, state, zip) "
+                "VALUES (777777777, 777777777, 'Ghost Org', 'Ghost Clinic', '', 'Boston', 'MA', '02114');"
+            )
             con.execute("UPDATE release_meta SET sync_in_progress = 1 WHERE id = 1;")
     finally:
         con.close()
 
-    # Release C arrives (or even retrying A!): sync_in_progress=1 must invalidate snapshot A and purge Partial B
     args_c = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-09"])
     assert run_pipeline(args_c) == 0
 
     con = sqlite3.connect(str(db_path))
     try:
         assert con.execute("SELECT COUNT(*) FROM locations WHERE id = 888888888").fetchone()[0] == 0
-        assert con.execute("SELECT COUNT(*) FROM locations_rtree WHERE id = 888888888").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM locations_rtree WHERE id IN (888888888, 777777777)").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM name_fts WHERE rowid = 777777777").fetchone()[0] == 0
         assert con.execute("SELECT COUNT(*) FROM organizations WHERE id = 'org-partial-b'").fetchone()[0] == 0
         row = con.execute("SELECT release_date, sync_in_progress FROM release_meta WHERE id = 1").fetchone()
         assert row == ("2026-12-09", 0)
     finally:
         con.close()
+
+
+def test_manifest_html_ignores_pwa_and_supports_shards_and_prefixes() -> None:
+    """Verify PWA <link rel='manifest'> is ignored, separated names match longest resource, and shards aren't overwritten."""
+    from ingest.manifest import (
+        _canonical_resource_key,
+        _discover_candidate_manifest_urls,
+        parse_manifest_json,
+        validate_manifest,
+    )
+
+    # Prefix ordering check
+    assert _canonical_resource_key("organization_affiliation.ndjson.zst") == "08-OrganizationAffiliation"
+    assert _canonical_resource_key("practitioner-role-part2.ndjson.zst") == "07-PractitionerRole"
+    assert _canonical_resource_key("organization.ndjson.zst") == "01-Organization"
+
+    # PWA manifest exclusion
+    html_page = """
+    <html><head>
+      <link rel="manifest" href="/manifest.json" />
+      <a href="/downloads/release-manifest.json?v=1&amp;sig=abc">Open manifest JSON</a>
+    </head></html>
+    """
+    candidates = _discover_candidate_manifest_urls(html_page, "https://directory.cms.gov/downloads")
+    assert all(not c.endswith("/manifest.json") for c in candidates)
+    assert "https://directory.cms.gov/downloads/release-manifest.json?v=1&sig=abc" in candidates
+
+    # Multi-shard preservation + presigned URL query stripping
+    raw = {
+        "release_date": "2026-12-02",
+        "files": [
+            {"url": "https://cdn.example/01-Organization.ndjson.zst?sig=1&amp;exp=9"},
+            {"url": "https://cdn.example/02-Location.ndjson.zst?sig=2"},
+            {"url": "https://cdn.example/04-HealthcareService.ndjson.zst?sig=4"},
+            {"url": "https://cdn.example/05-InsurancePlan.ndjson.zst?sig=5"},
+            {"url": "https://cdn.example/06-Practitioner.ndjson.zst?sig=6"},
+            {"url": "https://cdn.example/07-PractitionerRole-part1.ndjson.zst?sig=7a"},
+            {"url": "https://cdn.example/07-PractitionerRole-part2.ndjson.zst?sig=7b"},
+            {"url": "https://cdn.example/08-OrganizationAffiliation.ndjson.zst?sig=8"},
+        ],
+    }
+    manifest = parse_manifest_json(raw, "https://directory.cms.gov/downloads")
+    validate_manifest(manifest)
+    assert len(manifest.iter_files("07-PractitionerRole")) == 2
+    assert manifest.iter_files("01-Organization")[0].name == "01-Organization.ndjson.zst"
+    assert "&amp;" not in manifest.iter_files("01-Organization")[0].url
+
+
+def test_d1_byte_budget_and_atomic_fts_batches() -> None:
+    """Byte-budgeted statement builders must stay under D1's 100KB limit and pair FTS5 DELETE+INSERT."""
+    from ingest.diff_and_sync import (
+        D1_HARD_STATEMENT_CAP_BYTES,
+        _iter_atomic_fts_upsert_batches,
+        _iter_byte_bounded_upserts,
+        TABLE_SPECS,
+    )
+
+    org_spec = next(s for s in TABLE_SPECS if s.name == "organizations")
+    wide_rows = [(f"org-{i}", "A" * 5000, "prov") for i in range(15)]
+    stmts = list(_iter_byte_bounded_upserts(org_spec, iter(wide_rows), max_rows=200, max_bytes=20_000))
+    assert len(stmts) >= 4
+    for sql, _cnt in stmts:
+        assert len(sql.encode("utf-8")) <= 20_000
+        assert len(sql.encode("utf-8")) < D1_HARD_STATEMENT_CAP_BYTES
+
+    fts_rows = [(i + 1, "Hospital", f"Loc {i}", "Dr. Name | " * 400, "Boston", "MA", "02114") for i in range(6)]
+    groups = list(_iter_atomic_fts_upsert_batches(iter(fts_rows), max_rows=200, max_bytes=15_000))
+    assert len(groups) >= 2
+    for group, _cnt in groups:
+        assert len(group) == 2
+        assert group[0].startswith("DELETE FROM name_fts WHERE rowid IN")
+        assert group[1].startswith("INSERT INTO name_fts")
+        assert len(group[1].encode("utf-8")) < D1_HARD_STATEMENT_CAP_BYTES
+
+
+def test_d1_client_retry_after_and_no_4xx_retry(monkeypatch) -> None:
+    """CloudflareD1Client honors Retry-After on 429, checks per-statement success, and does not retry HTTP 400."""
+    import httpx
+    import pytest
+
+    from ingest.diff_and_sync import CloudflareD1Client
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("ingest.diff_and_sync.time.sleep", lambda s: sleeps.append(s))
+
+    req = httpx.Request("POST", "https://api.cloudflare.com/client/v4/accounts/acc/d1/database/db/query")
+    responses = [
+        httpx.Response(429, headers={"Retry-After": "3"}, text="rate limited", request=req),
+        httpx.Response(200, json={"success": True, "result": [{"success": True, "results": []}]}, request=req),
+    ]
+    calls = {"n": 0}
+
+    client = CloudflareD1Client("acc", "tok", "db", requests_per_second=100.0, max_retries=3)
+    try:
+        def fake_post(url, headers=None, json=None):
+            calls["n"] += 1
+            return responses.pop(0)
+
+        monkeypatch.setattr(client._client, "post", fake_post)
+        client.execute_sql("SELECT 1;")
+        assert calls["n"] == 2
+        assert any(abs(s - 3.0) < 0.01 for s in sleeps)
+
+        # Permanent HTTP 400 must fail immediately on attempt 1 without retrying
+        calls["n"] = 0
+        monkeypatch.setattr(
+            client._client,
+            "post",
+            lambda url, headers=None, json=None: (
+                calls.__setitem__("n", calls["n"] + 1)
+                or httpx.Response(400, text="bad sql", request=req)
+            ),
+        )
+        with pytest.raises(httpx.HTTPStatusError):
+            client.execute_sql("BAD SQL")
+        assert calls["n"] == 1
+    finally:
+        client.close()
+
+
+def test_geocoder_transient_census_error_does_not_poison_cache(tmp_path: Path, monkeypatch) -> None:
+    """Transient Census API failures must use ephemeral ZCTA coords without caching 'zcta' permanently."""
+    import duckdb
+    import pyarrow.parquet as pq
+
+    import ingest.geocode as geo_mod
+    from ingest.storage import StateStore
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            """
+            CREATE TABLE raw_locations (
+                address VARCHAR, city VARCHAR, state VARCHAR, zip VARCHAR,
+                lat DOUBLE, lon DOUBLE, addr_key VARCHAR
+            );
+            """
+        )
+        key = geo_mod.normalize_address_key("55 Fruit St", "Boston", "MA", "02114")
+        con.execute(
+            "INSERT INTO raw_locations VALUES ('55 Fruit St', 'Boston', 'MA', '02114', NULL, NULL, ?)",
+            [key],
+        )
+
+        def failing_census(client, chunk):
+            raise RuntimeError("503 Service Unavailable")
+
+        monkeypatch.setattr(geo_mod, "_call_census_batch_geocoder", failing_census)
+
+        store = StateStore(local_dir=tmp_path / "state")
+        stats = geo_mod.geocode_missing_locations(
+            con=con,
+            store=store,
+            zcta_path=REPO_ROOT / "web" / "public" / "data" / "zcta.json",
+            work_dir=tmp_path / "work",
+            census_enabled=True,
+        )
+        assert stats["transient_zcta_fallback"] == 1
+        assert stats["zcta_fallback"] == 0
+        # Coordinates resolved in-memory for this run...
+        row = con.execute("SELECT lat, lon FROM raw_locations").fetchone()
+        assert row is not None and 42.3 < row[0] < 42.4
+        # ...but NOT persisted into geocode_cache.parquet!
+        cache_path = tmp_path / "state" / "cache" / "geocode_cache.parquet"
+        assert not cache_path.exists() or len(pq.read_table(cache_path)) == 0
+    finally:
+        con.close()
+
 
 
 

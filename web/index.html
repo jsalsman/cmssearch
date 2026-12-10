@@ -77,6 +77,8 @@
           <input
             id="name-search-input"
             type="search"
+            role="combobox"
+            aria-expanded="false"
             placeholder="Search doctor, clinic, or hospital name..."
             autocomplete="off"
             aria-autocomplete="list"
@@ -110,6 +112,8 @@
                   <input
                     id="zip-input"
                     type="text"
+                    role="combobox"
+                    aria-expanded="false"
                     placeholder="e.g. 02114 or Boston"
                     autocomplete="off"
                     aria-autocomplete="list"
@@ -136,6 +140,8 @@
                 <input
                   id="specialty-input"
                   type="text"
+                  role="combobox"
+                  aria-expanded="false"
                   placeholder="e.g. eye doctor, primary care, heart..."
                   autocomplete="off"
                   aria-autocomplete="list"
@@ -157,6 +163,8 @@
                 <input
                   id="plan-input"
                   type="text"
+                  role="combobox"
+                  aria-expanded="false"
                   placeholder="e.g. BlueCard PPO, Medicare, Aetna..."
                   autocomplete="off"
                   aria-autocomplete="list"
@@ -174,9 +182,9 @@
             <!-- Provider Type + Accepting New Patients -->
             <div class="field-group compact-filters">
               <div class="segmented" role="radiogroup" aria-label="Provider type">
-                <button type="button" class="seg-btn active" data-provider-type="all" aria-checked="true" role="radio">All</button>
-                <button type="button" class="seg-btn" data-provider-type="organization" aria-checked="false" role="radio">Hospitals &amp; Clinics</button>
-                <button type="button" class="seg-btn" data-provider-type="individual" aria-checked="false" role="radio">Individual</button>
+                <button type="button" class="seg-btn active" data-provider-type="all" aria-checked="true" role="radio" tabindex="0">All</button>
+                <button type="button" class="seg-btn" data-provider-type="organization" aria-checked="false" role="radio" tabindex="-1">Hospitals &amp; Clinics</button>
+                <button type="button" class="seg-btn" data-provider-type="individual" aria-checked="false" role="radio" tabindex="-1">Individual</button>
               </div>
               <label class="checkbox-pill" for="accepting-checkbox">
                 <input id="accepting-checkbox" type="checkbox" />
@@ -185,7 +193,7 @@
             </div>
 
             <div class="filters-footer">
-              <span id="results-summary" class="results-summary">Loading map area...</span>
+              <span id="results-summary" class="results-summary" aria-live="polite">Loading map area...</span>
               <button id="reset-filters-btn" type="button" class="btn-link hidden">Reset filters</button>
             </div>
           </section>

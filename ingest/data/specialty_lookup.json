@@ -3,13 +3,25 @@
     "display_name": "Mental Health Counselor",
     "id": 23
   },
+  "101YP2500X": {
+    "display_name": "Professional Counselor (LPC)",
+    "id": 62
+  },
   "103T00000X": {
     "display_name": "Psychologist",
     "id": 21
   },
+  "103TC0700X": {
+    "display_name": "Clinical Psychologist",
+    "id": 59
+  },
   "1041C0700X": {
     "display_name": "Clinical Social Worker",
     "id": 22
+  },
+  "106H00000X": {
+    "display_name": "Marriage & Family Therapist (LMFT)",
+    "id": 63
   },
   "111N00000X": {
     "display_name": "Chiropractic",
@@ -18,6 +30,10 @@
   "122300000X": {
     "display_name": "General Practice Dentistry",
     "id": 24
+  },
+  "1223G0001X": {
+    "display_name": "General Practice Dentistry (Clinic)",
+    "id": 60
   },
   "1223P0221X": {
     "display_name": "Pediatric Dentistry",
@@ -42,6 +58,10 @@
   "207K00000X": {
     "display_name": "Allergy & Immunology",
     "id": 40
+  },
+  "207L00000X": {
+    "display_name": "Anesthesiology",
+    "id": 66
   },
   "207N00000X": {
     "display_name": "Dermatology",
@@ -78,6 +98,10 @@
   "207RG0100X": {
     "display_name": "Gastroenterology",
     "id": 30
+  },
+  "207RG0300X": {
+    "display_name": "Geriatric Medicine (Internal Medicine)",
+    "id": 70
   },
   "207RH0003X": {
     "display_name": "Hematology & Oncology",
@@ -179,6 +203,10 @@
     "display_name": "Thoracic Surgery (Cardiothoracic Vascular)",
     "id": 11
   },
+  "208M00000X": {
+    "display_name": "Hospitalist",
+    "id": 68
+  },
   "208VP0014X": {
     "display_name": "Interventional Pain Medicine",
     "id": 56
@@ -190,6 +218,14 @@
   "225100000X": {
     "display_name": "Physical Therapy",
     "id": 49
+  },
+  "225X00000X": {
+    "display_name": "Occupational Therapy",
+    "id": 64
+  },
+  "235Z00000X": {
+    "display_name": "Speech-Language Pathology",
+    "id": 65
   },
   "261QF0400X": {
     "display_name": "Federally Qualified Health Center (FQHC)",
@@ -215,9 +251,21 @@
     "display_name": "Pharmacy",
     "id": 54
   },
+  "3336C0003X": {
+    "display_name": "Community/Retail Pharmacy",
+    "id": 61
+  },
   "363A00000X": {
     "display_name": "Physician Assistant",
     "id": 5
+  },
+  "363L00000X": {
+    "display_name": "Nurse Practitioner",
+    "id": 58
+  },
+  "363LA2200X": {
+    "display_name": "Adult Health Nurse Practitioner",
+    "id": 69
   },
   "363LF0000X": {
     "display_name": "Family Nurse Practitioner",
@@ -226,5 +274,9 @@
   "363LP0200X": {
     "display_name": "Pediatric Nurse Practitioner",
     "id": 13
+  },
+  "367500000X": {
+    "display_name": "Certified Registered Nurse Anesthetist (CRNA)",
+    "id": 67
   }
 }

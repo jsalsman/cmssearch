@@ -61,6 +61,7 @@ body {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
 
@@ -1042,6 +1043,64 @@ body {
   margin: 0 6px;
 }
 
+.dropdown-item.active {
+  background: var(--accent-soft);
+  outline: 2px solid rgba(13, 110, 110, 0.25);
+  outline-offset: -2px;
+}
+
+/* Co-located pin picker popup */
+.map-picker-popup .maplibregl-popup-content {
+  padding: 10px 10px 8px;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  border: 1px solid var(--border);
+  min-width: 220px;
+  max-width: 290px;
+}
+
+.colocated-heading {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  margin-bottom: 6px;
+  padding-right: 18px;
+}
+
+.colocated-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.colocated-item {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.colocated-item:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.colocated-item strong {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.colocated-item span {
+  font-size: 11px;
+  color: var(--accent);
+}
+
 /* Responsive Breakpoint */
 @media (max-width: 900px) {
   .topbar {
@@ -1067,17 +1126,46 @@ body {
 
   .sidebar {
     width: 100%;
-    max-height: 48vh;
+    max-height: 46dvh;
+    overflow-y: auto;
     border-right: none;
     border-bottom: 1px solid var(--border);
+  }
+
+  .sidebar .filters-panel {
+    flex-shrink: 0;
+  }
+
+  .sidebar .results-list-wrap {
+    flex: none;
+    overflow-y: visible;
   }
 
   .sidebar.mobile-collapsed {
     display: none;
   }
 
+  .map-stage {
+    min-height: 240px;
+  }
+
+  .facility-drawer {
+    position: fixed;
+    top: 10px;
+    right: 10px;
+    left: 10px;
+    bottom: 10px;
+    width: auto;
+    max-width: none;
+    z-index: 80;
+  }
+
   .map-legend {
     display: none;
+  }
+
+  .map-floating-top {
+    top: 12px;
   }
 
   .app-footer {

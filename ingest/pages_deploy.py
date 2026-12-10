@@ -8,9 +8,10 @@ import os
 import re
 import shutil
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 
@@ -53,7 +54,6 @@ def ensure_pages_project_and_d1_binding(config: IngestConfig) -> None:
 
         get_resp.raise_for_status()
         if config.cloudflare_d1_database_id:
-            # Ensure production & preview D1 binding DB -> resolved cmssearch database_id
             d1_cfg = {"DB": {"id": config.cloudflare_d1_database_id}}
             patch_resp = client.patch(
                 f"{base}/{project}",
@@ -65,30 +65,54 @@ def ensure_pages_project_and_d1_binding(config: IngestConfig) -> None:
                     }
                 },
             )
-            if patch_resp.is_success:
-                logger.info(
-                    "Ensured Cloudflare Pages project '%s' D1 binding DB -> %s",
-                    project,
-                    config.cloudflare_d1_database_id,
+            if not patch_resp.is_success:
+                raise RuntimeError(
+                    f"Failed to configure D1 binding DB -> {config.cloudflare_d1_database_id} "
+                    f"on Cloudflare Pages project '{project}' (HTTP {patch_resp.status_code}): "
+                    f"{patch_resp.text[:400]}"
                 )
+            logger.info(
+                "Ensured Cloudflare Pages project '%s' D1 binding DB -> %s",
+                project,
+                config.cloudflare_d1_database_id,
+            )
 
 
-def _sync_wrangler_toml_database_id(database_id: str) -> None:
-    """Update wrangler.toml in the container workspace with the resolved D1 database UUID before deploy."""
-    if not database_id:
-        return
+@contextmanager
+def _temporary_wrangler_toml(config: IngestConfig) -> Iterator[None]:
+    """Temporarily populate wrangler.toml with resolved project/DB values during deploy, restoring afterwards."""
     wrangler_path = REPO_ROOT / "wrangler.toml"
-    if not wrangler_path.exists():
+    if not wrangler_path.exists() or not config.cloudflare_d1_database_id:
+        yield
         return
-    text = wrangler_path.read_text(encoding="utf-8")
+
+    original = wrangler_path.read_text(encoding="utf-8")
     updated = re.sub(
-        r'database_id\s*=\s*"[^"]*"',
-        f'database_id = "{database_id}"',
-        text,
+        r'^name\s*=\s*"[^"]*"',
+        f'name = "{config.cloudflare_pages_project_name}"',
+        original,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    updated = re.sub(
+        r'database_name\s*=\s*"[^"]*"',
+        f'database_name = "{config.cloudflare_d1_database_name}"',
+        updated,
         count=1,
     )
-    if updated != text:
-        wrangler_path.write_text(updated, encoding="utf-8")
+    updated = re.sub(
+        r'database_id\s*=\s*"[^"]*"',
+        f'database_id = "{config.cloudflare_d1_database_id}"',
+        updated,
+        count=1,
+    )
+    try:
+        if updated != original:
+            wrangler_path.write_text(updated, encoding="utf-8")
+        yield
+    finally:
+        if updated != original:
+            wrangler_path.write_text(original, encoding="utf-8")
 
 
 def prepare_pages_bundle(config: IngestConfig, manifest: ReleaseManifest) -> Path:
@@ -134,9 +158,8 @@ def deploy_cloudflare_pages(config: IngestConfig, manifest: ReleaseManifest) -> 
         )
 
     ensure_pages_project_and_d1_binding(config)
-    _sync_wrangler_toml_database_id(config.cloudflare_d1_database_id)
-
     dist_dir = prepare_pages_bundle(config, manifest)
+
     wrangler_bin = shutil.which("wrangler") or shutil.which("npx")
     if not wrangler_bin:
         raise RuntimeError("Neither `wrangler` nor `npx` found in PATH for Cloudflare Pages deploy.")
@@ -163,7 +186,9 @@ def deploy_cloudflare_pages(config: IngestConfig, manifest: ReleaseManifest) -> 
         config.cloudflare_pages_project_name,
         config.pages_branch,
     )
-    result = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+    with _temporary_wrangler_toml(config):
+        result = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+
     if result.returncode != 0:
         raise RuntimeError(
             f"wrangler pages deploy failed (exit {result.returncode}):\n"

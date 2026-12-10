@@ -88,6 +88,7 @@ export interface NetworkSummary {
   id: number;
   name: string;
   payer_name: string;
+  total_plan_count?: number;
   plans: Array<{
     id: number;
     name: string;
@@ -124,6 +125,7 @@ export interface LocationDetailResponse {
   }>;
   networks: NetworkSummary[];
   practitioners: PractitionerSummary[];
+  practitioners_truncated?: boolean;
   release_date: string;
 }
 

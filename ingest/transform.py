@@ -21,7 +21,7 @@ import pyarrow as pa
 import zstandard as zstd
 
 from ingest.config import IngestConfig, stable_int_id
-from ingest.geocode import geocode_missing_locations, normalize_address_key
+from ingest.geocode import geocode_missing_locations, normalize_address_key, normalize_zip5
 from ingest.manifest import ReleaseManifest, download_release_file, validate_manifest
 from ingest.storage import StateStore
 
@@ -298,8 +298,7 @@ def _ingest_locations(con: duckdb.DuckDBPyConnection, path: Path, batch_size: in
         city = str(addr.get("city") or "").strip()
         state = str(addr.get("state") or "").strip().upper()[:2]
         raw_zip = str(addr.get("postalCode") or "").strip()
-        digits = "".join(ch for ch in raw_zip if ch.isdigit())
-        zip5 = digits[:5] if len(digits) >= 5 else digits
+        zip5 = normalize_zip5(raw_zip)
 
         phone = ""
         for tc in rec.get("telecom") or []:
@@ -310,6 +309,15 @@ def _ingest_locations(con: duckdb.DuckDBPyConnection, path: Path, batch_size: in
         pos = rec.get("position") or {}
         lat_raw = pos.get("latitude")
         lon_raw = pos.get("longitude")
+        if lat_raw is None or lon_raw is None:
+            for ext in addr.get("extension") or []:
+                if isinstance(ext, dict) and "geolocation" in str(ext.get("url") or "").lower():
+                    for sub in ext.get("extension") or []:
+                        if isinstance(sub, dict):
+                            if sub.get("url") == "latitude" and sub.get("valueDecimal") is not None:
+                                lat_raw = sub.get("valueDecimal")
+                            elif sub.get("url") == "longitude" and sub.get("valueDecimal") is not None:
+                                lon_raw = sub.get("valueDecimal")
         lat: float | None = None
         lon: float | None = None
         if lat_raw is not None and lon_raw is not None:
@@ -470,16 +478,20 @@ def _ingest_practitioners(con: duckdb.DuckDBPyConnection, path: Path, batch_size
 
         full_name = ""
         credentials = ""
-        for nm in rec.get("name") or []:
-            if not isinstance(nm, dict):
-                continue
+        use_rank = {"official": 0, "usual": 1, "": 2, "nickname": 3, "temp": 4, "maiden": 5, "old": 6}
+        ranked_names = sorted(
+            [nm for nm in (rec.get("name") or []) if isinstance(nm, dict)],
+            key=lambda nm: use_rank.get(str(nm.get("use") or "").strip().lower(), 3),
+        )
+        for nm in ranked_names:
             given = " ".join(str(x).strip() for x in (nm.get("given") or []) if str(x).strip())
             family = str(nm.get("family") or "").strip()
             text = str(nm.get("text") or "").strip()
-            full_name = " ".join(p for p in (given, family) if p).strip() or text
-            suffixes = [str(s).strip() for s in (nm.get("suffix") or []) if str(s).strip()]
-            credentials = ", ".join(suffixes)
-            if full_name:
+            candidate_name = " ".join(p for p in (given, family) if p).strip() or text
+            if candidate_name:
+                full_name = candidate_name
+                suffixes = [str(s).strip() for s in (nm.get("suffix") or []) if str(s).strip()]
+                credentials = ", ".join(suffixes)
                 break
         if not full_name:
             continue
@@ -681,7 +693,8 @@ def run_transform(
         # Validate all required CMS NPD resources are present before downloading or exporting
         validate_manifest(manifest)
 
-        # Stream each required .ndjson.zst release file
+        # Stream each required .ndjson.zst release file (supporting multi-file shards)
+        # Immediately unlink downloaded remote .zst files after ingest to keep Cloud Run /tmp tmpfs tiny.
         ingest_counts: dict[str, int] = {}
         handlers = [
             ("01-Organization", _ingest_organizations),
@@ -693,10 +706,18 @@ def run_transform(
             ("08-OrganizationAffiliation", _ingest_org_affiliations),
         ]
         for key, fn in handlers:
-            rel_file = manifest.files[key]
-            local_file = download_release_file(rel_file, downloads_dir)
-            ingest_counts[key] = fn(con, local_file)
-            logger.info("Stream-ingested %s: %d projected rows", key, ingest_counts[key])
+            total_rows = 0
+            for rel_file in manifest.iter_files(key):
+                was_preexisting = bool(rel_file.local_path and rel_file.local_path.exists())
+                local_file = download_release_file(rel_file, downloads_dir)
+                try:
+                    total_rows += fn(con, local_file)
+                finally:
+                    if not was_preexisting and local_file.exists():
+                        local_file.unlink(missing_ok=True)
+                        rel_file.local_path = None
+            ingest_counts[key] = total_rows
+            logger.info("Stream-ingested %s: %d projected rows", key, total_rows)
 
         # Incremental geocoding for locations lacking position coordinates
         geo_stats = geocode_missing_locations(
@@ -708,12 +729,26 @@ def run_transform(
             batch_size=config.census_batch_size,
         )
 
-        # Build normalized final tables in DuckDB
+        # Deduplicate raw_orgs by primary key first so downstream LEFT JOINs never multiply rows
+        con.execute(
+            """
+            CREATE TABLE dedup_orgs AS
+            SELECT id, name, org_type, is_network, part_of_id
+            FROM (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY name, org_type) AS rn
+                FROM raw_orgs
+            )
+            WHERE rn = 1;
+            DROP TABLE raw_orgs;
+            """
+        )
+
+        # Build normalized final tables with strict PK deduplication
         con.execute(
             """
             CREATE TABLE organizations AS
-            SELECT DISTINCT id, name, org_type AS type
-            FROM raw_orgs
+            SELECT id, name, org_type AS type
+            FROM dedup_orgs
             WHERE NOT is_network;
             """
         )
@@ -721,12 +756,12 @@ def run_transform(
         # Networks (Organizations of type 'ntwk' with payer name resolved via partOf)
         raw_nets = con.execute(
             """
-            SELECT DISTINCT
+            SELECT
                 n.id AS fhir_id,
                 n.name AS name,
                 COALESCE(p.name, '') AS payer_name
-            FROM raw_orgs n
-            LEFT JOIN raw_orgs p ON p.id = n.part_of_id
+            FROM dedup_orgs n
+            LEFT JOIN dedup_orgs p ON p.id = n.part_of_id
             WHERE n.is_network
             ORDER BY n.id;
             """
@@ -740,21 +775,38 @@ def run_transform(
             }
         )
         con.register("_nets_arrow", net_tbl)
-        con.execute("CREATE TABLE networks AS SELECT * FROM _nets_arrow;")
+        con.execute(
+            """
+            CREATE TABLE networks AS
+            SELECT id, fhir_id, name, payer_name
+            FROM (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY fhir_id) AS rn
+                FROM _nets_arrow
+            )
+            WHERE rn = 1;
+            """
+        )
         con.unregister("_nets_arrow")
 
         con.execute(
             """
             CREATE TABLE insurance_plans AS
-            SELECT DISTINCT
-                p.plan_int_id AS id,
-                p.fhir_id,
-                p.name,
-                COALESCE(o.name, '') AS payer_name,
-                p.plan_type
-            FROM raw_insurance_plans p
-            LEFT JOIN raw_orgs o ON o.id = p.owned_by_org_id
-            ORDER BY p.plan_int_id;
+            SELECT id, fhir_id, name, payer_name, plan_type
+            FROM (
+                SELECT
+                    p.plan_int_id AS id,
+                    p.fhir_id,
+                    p.name,
+                    COALESCE(o.name, '') AS payer_name,
+                    p.plan_type,
+                    ROW_NUMBER() OVER (PARTITION BY p.plan_int_id ORDER BY p.fhir_id, p.name) AS rn
+                FROM raw_insurance_plans p
+                LEFT JOIN dedup_orgs o ON o.id = p.owned_by_org_id
+            )
+            WHERE rn = 1
+            ORDER BY id;
+            DROP TABLE raw_insurance_plans;
+            DROP TABLE dedup_orgs;
             """
         )
 
@@ -767,31 +819,70 @@ def run_transform(
             FROM raw_plan_networks rpn
             JOIN insurance_plans ip ON ip.id = rpn.plan_int_id
             JOIN networks n ON n.fhir_id = rpn.network_fhir_id;
+            DROP TABLE raw_plan_networks;
             """
         )
 
-        # Deduplicated valid geocoded locations
+        # Deduplicate valid geocoded locations on loc_int_id (guarding against 52-bit hash collisions)
+        # and backfill missing managingOrganization from raw_roles / raw_services.
+        collision_cnt = con.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT loc_int_id
+                FROM (SELECT DISTINCT loc_int_id, fhir_id FROM raw_locations WHERE lat IS NOT NULL AND lon IS NOT NULL)
+                GROUP BY loc_int_id
+                HAVING COUNT(*) > 1
+            );
+            """
+        ).fetchone()
+        if collision_cnt and int(collision_cnt[0]) > 0:
+            logger.warning("Detected %d 52-bit loc_int_id hash collisions; deduplicating deterministically.", int(collision_cnt[0]))
+
         con.execute(
             """
             CREATE TABLE valid_locations AS
-            SELECT
-                loc_int_id AS id,
-                fhir_id,
-                name,
-                address,
-                city,
-                state,
-                zip,
-                phone,
-                ROUND(lat, 6) AS lat,
-                ROUND(lon, 6) AS lon,
-                CASE WHEN org_id IN (SELECT id FROM organizations) THEN org_id ELSE NULL END AS org_id
-            FROM (
-                SELECT *, ROW_NUMBER() OVER (PARTITION BY fhir_id ORDER BY name) AS rn
-                FROM raw_locations
-                WHERE lat IS NOT NULL AND lon IS NOT NULL
+            WITH fallback_orgs AS (
+                SELECT location_fhir_id, FIRST(org_id ORDER BY org_id) AS fallback_org_id
+                FROM (
+                    SELECT location_fhir_id, org_id FROM raw_roles WHERE org_id <> ''
+                    UNION ALL
+                    SELECT location_fhir_id, org_id FROM raw_services WHERE org_id <> ''
+                )
+                GROUP BY location_fhir_id
+            ),
+            dedup_locs AS (
+                SELECT
+                    l.loc_int_id AS id,
+                    l.fhir_id,
+                    l.name,
+                    l.address,
+                    l.city,
+                    l.state,
+                    l.zip,
+                    l.phone,
+                    ROUND(l.lat, 6) AS lat,
+                    ROUND(l.lon, 6) AS lon,
+                    COALESCE(NULLIF(l.org_id, ''), fo.fallback_org_id) AS raw_org_id,
+                    ROW_NUMBER() OVER (PARTITION BY l.loc_int_id ORDER BY l.fhir_id, l.name) AS rn
+                FROM raw_locations l
+                LEFT JOIN fallback_orgs fo ON fo.location_fhir_id = l.fhir_id
+                WHERE l.lat IS NOT NULL AND l.lon IS NOT NULL
             )
-            WHERE rn = 1;
+            SELECT
+                dl.id,
+                dl.fhir_id,
+                dl.name,
+                dl.address,
+                dl.city,
+                dl.state,
+                dl.zip,
+                dl.phone,
+                dl.lat,
+                dl.lon,
+                CASE WHEN dl.raw_org_id IN (SELECT id FROM organizations) THEN dl.raw_org_id ELSE NULL END AS org_id
+            FROM dedup_locs dl
+            WHERE dl.rn = 1;
+            DROP TABLE raw_locations;
             """
         )
 
@@ -804,6 +895,7 @@ def run_transform(
                 FROM raw_practitioners
             )
             WHERE rn = 1;
+            DROP TABLE raw_practitioners;
             """
         )
 
@@ -842,6 +934,7 @@ def run_transform(
             FROM role_agg ra
             LEFT JOIN spec_agg sa
               ON sa.location_id = ra.location_id AND sa.practitioner_id = ra.practitioner_id;
+            DROP TABLE raw_roles;
             """
         )
 
@@ -861,6 +954,8 @@ def run_transform(
                 JOIN valid_locations l ON l.fhir_id = sv.location_fhir_id
                 JOIN specialties s ON s.nucc_code = sv.nucc_code
             );
+            DROP TABLE raw_role_specialties;
+            DROP TABLE raw_services;
             """
         )
 
@@ -890,6 +985,8 @@ def run_transform(
                 JOIN networks n ON n.fhir_id = oa.network_fhir_id
                 WHERE oa.location_fhir_id = ''
             );
+            DROP TABLE raw_role_networks;
+            DROP TABLE raw_org_affiliations;
             """
         )
 
@@ -939,20 +1036,25 @@ def run_transform(
             LEFT JOIN organizations o ON o.id = l.org_id
             LEFT JOIN lp_stats st ON st.location_id = l.id
             LEFT JOIN primary_spec ps ON ps.location_id = l.id;
+            DROP TABLE valid_locations;
             """
         )
 
-        # Pre-aggregated FTS5 source table (1 row per location indexing org, location, and practitioner names)
+        # Pre-aggregated FTS5 source table (1 row per location; practitioner_names capped at 8,000 chars
+        # so no single hospital row can ever breach Cloudflare D1's hard 100 KB SQL statement limit).
         con.execute(
             """
             CREATE TABLE name_fts_source AS
             WITH prac_names AS (
                 SELECT
                     lp.location_id,
-                    STRING_AGG(
-                        CASE WHEN p.credentials <> '' THEN p.name || ' ' || p.credentials ELSE p.name END,
-                        ' | '
-                        ORDER BY p.name
+                    LEFT(
+                        STRING_AGG(
+                            CASE WHEN p.credentials <> '' THEN p.name || ' ' || p.credentials ELSE p.name END,
+                            ' | '
+                            ORDER BY p.name
+                        ),
+                        8000
                     ) AS practitioner_names
                 FROM location_practitioners lp
                 JOIN practitioners p ON p.id = lp.practitioner_id

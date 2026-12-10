@@ -97,7 +97,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     )
 
     # 1. Auto-discover (or create) Cloudflare D1 database 'cmssearch' & bootstrap schema when remote
-    d1_meta: dict[str, str] | None = None
+    d1_meta: dict[str, Any] | None = None
     if config.local_d1:
         d1_meta = fetch_local_d1_release_meta(config.local_d1_sqlite_path)
     else:
@@ -133,13 +133,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
     validate_manifest(manifest)
 
     logger.info(
-        "Manifest release_date=%s hash=%s files=%d",
+        "Manifest release_date=%s hash=%s resources=%d",
         manifest.release_date,
         manifest.manifest_hash[:12],
         len(manifest.files),
     )
 
-    # 3. Distinguish D1 sync completion vs full pipeline (D1 + Pages deploy + snapshot persistence)
+    # 3. Distinguish D1 sync completion vs full pipeline (D1 + immutable snapshot + Pages deploy)
     d1_sync_interrupted = bool(d1_meta and d1_meta.get("sync_in_progress"))
     d1_already_synced = bool(
         d1_meta
@@ -150,7 +150,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
     pages_already_deployed = config.skip_pages_deploy or bool(
         d1_meta and d1_meta.get("pages_deployed_hash") == manifest.manifest_hash
     )
-    store_up_to_date = not has_release_changed(manifest, store)
+    d1_snapshot_state = store.read_json("state/d1_manifest.json")
+    snapshot_already_persisted = bool(
+        d1_snapshot_state and d1_snapshot_state.get("manifest_hash") == manifest.manifest_hash
+    )
+    store_up_to_date = (not has_release_changed(manifest, store)) and snapshot_already_persisted
 
     if not config.force and d1_already_synced and pages_already_deployed and (store_up_to_date or not store.is_gcs):
         logger.info(
@@ -160,69 +164,106 @@ def run_pipeline(args: argparse.Namespace) -> int:
         )
         return 0
 
-    # 4. Download prior Parquet snapshot ONLY if D1 had a clean prior sync (sync_in_progress == 0)
-    #    AND the snapshot manifest hash matches D1's release_meta.manifest_hash.
-    prev_snapshot_dir = config.work_dir / "prev_snapshot"
-    if prev_snapshot_dir.exists():
-        shutil.rmtree(prev_snapshot_dir)
+    immutable_snapshot_prefix = f"snapshots/{manifest.manifest_hash}"
+    plans_rel_path = f"{immutable_snapshot_prefix}/plans.json"
 
-    d1_manifest_state = store.read_json("state/d1_manifest.json") or store.read_json("state/last_manifest.json")
-    snapshot_hash = str(d1_manifest_state.get("manifest_hash") or "") if d1_manifest_state else ""
-    d1_hash = str(d1_meta.get("manifest_hash") or "") if d1_meta else ""
-
-    has_prev_snapshot = False
-    if d1_sync_interrupted:
-        logger.warning(
-            "Previous D1 sync was interrupted (sync_in_progress=1); "
-            "invalidating prior snapshot trust and forcing full D1 reconciliation."
-        )
-    elif d1_hash and snapshot_hash == d1_hash:
-        prev_files = store.download_directory("snapshots/latest", prev_snapshot_dir)
-        has_prev_snapshot = len(prev_files) > 0
-        logger.info("Prior snapshot files loaded (verified match with D1 %s): %d", d1_hash[:12], len(prev_files))
-    elif d1_hash:
-        logger.info(
-            "Prior snapshot hash (%s) does not match D1 manifest_hash (%s); "
-            "falling back to full D1 reconciliation.",
-            snapshot_hash[:12] or "none",
-            d1_hash[:12],
-        )
-    else:
-        logger.info("No existing D1 release_meta found; running initial load.")
-
-    # 5. Stream-decompress .ndjson.zst -> DuckDB -> geocode -> write new Parquet snapshot + plans.json
-    new_snapshot_dir = config.work_dir / "new_snapshot"
-    if new_snapshot_dir.exists():
-        shutil.rmtree(new_snapshot_dir)
-    transform_summary = run_transform(
-        manifest=manifest,
-        config=config,
-        store=store,
-        snapshot_dir=new_snapshot_dir,
+    # Fast path: D1 & immutable snapshot already succeeded, only Pages deploy needs to resume
+    can_resume_pages_only = (
+        not config.force
+        and d1_already_synced
+        and snapshot_already_persisted
+        and not pages_already_deployed
+        and store.download_file(plans_rel_path, config.plans_web_out)
     )
 
-    # 6. Apply D1 diff unless D1 already completed for this exact manifest (e.g., resuming after Pages failure)
+    transform_summary: dict[str, Any]
     sync_summary: dict[str, Any]
-    if d1_already_synced and not config.force:
+
+    if can_resume_pages_only:
         logger.info(
-            "D1 already holds release %s (%s); skipping redundant D1 sync and resuming remaining steps.",
+            "Resuming Cloudflare Pages deployment only for release %s (%s) using stored plans.json.",
             manifest.release_date,
             manifest.manifest_hash[:12],
         )
+        transform_summary = {"resumed_skip": True}
         sync_summary = {"resumed_skip": True, "release_date": manifest.release_date}
     else:
-        sync_summary = apply_diff_to_d1(
-            new_snapshot_dir=new_snapshot_dir,
-            prev_snapshot_dir=prev_snapshot_dir if has_prev_snapshot else None,
+        # 4. Stream-decompress .ndjson.zst -> DuckDB -> geocode -> write new Parquet snapshot + plans.json
+        #    (Run BEFORE downloading prev_snapshot so /tmp tmpfs never holds downloads + both snapshots at once.)
+        new_snapshot_dir = config.work_dir / "new_snapshot"
+        if new_snapshot_dir.exists():
+            shutil.rmtree(new_snapshot_dir)
+        transform_summary = run_transform(
             manifest=manifest,
             config=config,
+            store=store,
+            snapshot_dir=new_snapshot_dir,
         )
-        # Persist the D1-synchronized snapshot immediately so a subsequent release can diff
-        # accurately against D1 even if the Pages deployment step below fails transiently.
-        safe_date = manifest.release_date.replace("/", "-")
-        store.upload_directory(new_snapshot_dir, f"snapshots/{safe_date}")
-        store.upload_directory(new_snapshot_dir, "snapshots/latest")
-        store.write_json("state/d1_manifest.json", manifest.to_state_dict())
+
+        # 5. Apply D1 diff unless D1 already completed cleanly for this exact manifest
+        if d1_already_synced and not config.force:
+            logger.info(
+                "D1 already holds release %s (%s); skipping redundant D1 sync.",
+                manifest.release_date,
+                manifest.manifest_hash[:12],
+            )
+            sync_summary = {"resumed_skip": True, "release_date": manifest.release_date}
+        else:
+            # Download prior immutable Parquet snapshot ONLY if D1 had a clean prior sync (sync_in_progress == 0)
+            # AND state/d1_manifest.json matches D1's manifest_hash (never fall back to last_manifest.json).
+            prev_snapshot_dir = config.work_dir / "prev_snapshot"
+            if prev_snapshot_dir.exists():
+                shutil.rmtree(prev_snapshot_dir)
+
+            prev_snapshot_hash = (
+                str(d1_snapshot_state.get("manifest_hash") or "") if d1_snapshot_state else ""
+            )
+            prev_snapshot_prefix = (
+                str(d1_snapshot_state.get("snapshot_prefix") or "") if d1_snapshot_state else ""
+            )
+            d1_hash = str(d1_meta.get("manifest_hash") or "") if d1_meta else ""
+
+            has_prev_snapshot = False
+            if d1_sync_interrupted:
+                logger.warning(
+                    "Previous D1 sync was interrupted (sync_in_progress=1); "
+                    "invalidating prior snapshot trust and forcing full D1 reconciliation."
+                )
+            elif d1_hash and prev_snapshot_hash == d1_hash and prev_snapshot_prefix:
+                prev_files = store.download_directory(prev_snapshot_prefix, prev_snapshot_dir)
+                has_prev_snapshot = len(prev_files) > 0
+                logger.info(
+                    "Prior immutable snapshot loaded (%s, verified match with D1): %d files",
+                    prev_snapshot_prefix,
+                    len(prev_files),
+                )
+            elif d1_hash:
+                logger.info(
+                    "Prior snapshot hash (%s) does not match D1 manifest_hash (%s); "
+                    "falling back to full D1 reconciliation.",
+                    prev_snapshot_hash[:12] or "none",
+                    d1_hash[:12],
+                )
+            else:
+                logger.info("No existing D1 release_meta found; running initial load.")
+
+            sync_summary = apply_diff_to_d1(
+                new_snapshot_dir=new_snapshot_dir,
+                prev_snapshot_dir=prev_snapshot_dir if has_prev_snapshot else None,
+                manifest=manifest,
+                config=config,
+            )
+            if prev_snapshot_dir.exists():
+                shutil.rmtree(prev_snapshot_dir)
+
+        # 6. Persist immutable snapshot + plans.json + state/d1_manifest.json (even if resuming after snapshot upload failure)
+        if not snapshot_already_persisted or config.force or not d1_already_synced:
+            store.upload_directory(new_snapshot_dir, immutable_snapshot_prefix)
+            if config.plans_web_out.exists():
+                store.upload_file(config.plans_web_out, plans_rel_path)
+            d1_state = manifest.to_state_dict()
+            d1_state["snapshot_prefix"] = immutable_snapshot_prefix
+            store.write_json("state/d1_manifest.json", d1_state)
 
     # 7. Publish refreshed static SPA + Pages Functions (including updated plans.json) to Cloudflare Pages
     pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
@@ -232,7 +273,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
         mark_pages_deployed_in_d1(manifest=manifest, config=config)
 
     # 9. Record full end-to-end completion state after both D1 and Pages succeed
-    store.write_json("state/last_manifest.json", manifest.to_state_dict())
+    final_state = manifest.to_state_dict()
+    final_state["snapshot_prefix"] = immutable_snapshot_prefix
+    store.write_json("state/last_manifest.json", final_state)
 
     report = {
         "release_date": manifest.release_date,

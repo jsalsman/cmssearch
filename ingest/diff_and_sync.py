@@ -1,15 +1,17 @@
-"""Parquet snapshot diffing in DuckDB + batched, rate-limited Cloudflare D1 sync (HTTP API & local SQLite)."""
+"""Streaming Parquet snapshot diffing in DuckDB + byte-bounded, rate-limited Cloudflare D1 sync."""
 
 from __future__ import annotations
 
 import logging
+import math
 import random
+import re
 import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import duckdb
 import httpx
@@ -19,6 +21,9 @@ from ingest.config import IngestConfig, REPO_ROOT
 from ingest.manifest import ReleaseManifest
 
 logger = logging.getLogger(__name__)
+
+# Hard Cloudflare D1 SQL statement cap is 100,000 bytes; keep comfortable margin
+D1_HARD_STATEMENT_CAP_BYTES = 90_000
 
 
 @dataclass(frozen=True)
@@ -78,238 +83,322 @@ FTS_SPEC = TableSpec(
 )
 
 
-@dataclass
-class TableDiff:
-    upserts: list[tuple[Any, ...]]
-    deletes: list[tuple[Any, ...]]
-
-
 def _sql_literal(val: Any) -> str:
     if val is None:
         return "NULL"
     if isinstance(val, bool):
         return "1" if val else "0"
-    if isinstance(val, (int, float)):
+    if isinstance(val, int):
         return str(val)
-    escaped = str(val).replace("'", "''")
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return "NULL"
+        return str(val)
+    cleaned = str(val).replace("\x00", "")
+    escaped = cleaned.replace("'", "''")
     return f"'{escaped}'"
 
 
-def _fetch_existing_pks_from_d1(
+def _strip_sql_comments(raw_sql: str) -> str:
+    """Remove -- line comments outside single-quoted string literals."""
+    out_lines: list[str] = []
+    for line in raw_sql.splitlines():
+        in_quote = False
+        cut_idx: int | None = None
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if ch == "'":
+                if in_quote and i + 1 < len(line) and line[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = not in_quote
+            elif not in_quote and ch == "-" and i + 1 < len(line) and line[i + 1] == "-":
+                cut_idx = i
+                break
+            i += 1
+        trimmed = (line[:cut_idx] if cut_idx is not None else line).strip()
+        if trimmed:
+            out_lines.append(trimmed)
+    return "\n".join(out_lines)
+
+
+def _split_sql_statements(raw_sql: str) -> list[str]:
+    cleaned = _strip_sql_comments(raw_sql)
+    stmts: list[str] = []
+    buf: list[str] = []
+    for line in cleaned.splitlines():
+        buf.append(line)
+        if line.endswith(";"):
+            stmt = "\n".join(buf).strip()
+            buf = []
+            if stmt and not stmt.upper().startswith("PRAGMA "):
+                stmts.append(stmt)
+    if buf:
+        tail = "\n".join(buf).strip()
+        if tail and not tail.upper().startswith("PRAGMA "):
+            stmts.append(tail)
+    return stmts
+
+
+def _iter_existing_pks_from_d1(
     query_fn: Callable[[str], list[dict[str, Any]]],
-    spec: TableSpec,
+    table_name: str,
+    pk_columns: tuple[str, ...],
+    pk_types: tuple[str, ...],
+    select_aliases: tuple[str, ...] | None = None,
     page_size: int = 5000,
-) -> list[tuple[Any, ...]]:
-    """Page all existing primary keys from D1 using keyset pagination for snapshot-less reconciliation."""
-    pks: list[tuple[Any, ...]] = []
-    pk_cols = spec.pk_columns
-    pk_sql = ", ".join(pk_cols)
+) -> Iterator[list[tuple[Any, ...]]]:
+    """Stream existing primary keys from D1 in keyset-paginated chunks using SQLite row-value comparisons."""
+    aliases = select_aliases or pk_columns
+    select_expr = ", ".join(
+        f"{col} AS {alias}" if col != alias else col
+        for col, alias in zip(pk_columns, aliases, strict=True)
+    )
+    order_sql = ", ".join(pk_columns)
     last_key: tuple[Any, ...] | None = None
 
     while True:
         if last_key is None:
-            sql = f"SELECT {pk_sql} FROM {spec.name} ORDER BY {pk_sql} LIMIT {page_size};"
-        elif len(pk_cols) == 1:
+            sql = f"SELECT {select_expr} FROM {table_name} ORDER BY {order_sql} LIMIT {page_size};"
+        elif len(pk_columns) == 1:
             sql = (
-                f"SELECT {pk_sql} FROM {spec.name} "
-                f"WHERE {pk_cols[0]} > {_sql_literal(last_key[0])} "
-                f"ORDER BY {pk_sql} LIMIT {page_size};"
+                f"SELECT {select_expr} FROM {table_name} "
+                f"WHERE {pk_columns[0]} > {_sql_literal(last_key[0])} "
+                f"ORDER BY {order_sql} LIMIT {page_size};"
             )
         else:
+            lhs = "(" + ", ".join(pk_columns) + ")"
+            rhs = "(" + ", ".join(_sql_literal(v) for v in last_key) + ")"
             sql = (
-                f"SELECT {pk_sql} FROM {spec.name} "
-                f"WHERE ({pk_cols[0]} > {_sql_literal(last_key[0])} "
-                f"OR ({pk_cols[0]} = {_sql_literal(last_key[0])} AND {pk_cols[1]} > {_sql_literal(last_key[1])})) "
-                f"ORDER BY {pk_sql} LIMIT {page_size};"
+                f"SELECT {select_expr} FROM {table_name} "
+                f"WHERE {lhs} > {rhs} "
+                f"ORDER BY {order_sql} LIMIT {page_size};"
             )
 
         rows = query_fn(sql)
         if not rows:
             break
+        page: list[tuple[Any, ...]] = []
         for row in rows:
             key = tuple(
-                int(row[col]) if pk_t == "int" else str(row[col])
-                for col, pk_t in zip(pk_cols, spec.pk_types, strict=True)
+                int(row[alias]) if pk_t == "int" else str(row[alias])
+                for alias, pk_t in zip(aliases, pk_types, strict=True)
             )
-            pks.append(key)
-        last_key = pks[-1]
+            page.append(key)
+        yield page
+        last_key = page[-1]
         if len(rows) < page_size:
             break
-    return pks
 
 
-def compute_table_diff(
+def _populate_duckdb_existing_pks(
     con: duckdb.DuckDBPyConnection,
+    temp_table: str,
+    query_fn: Callable[[str], list[dict[str, Any]]],
+    table_name: str,
+    pk_columns: tuple[str, ...],
+    pk_types: tuple[str, ...],
+    select_aliases: tuple[str, ...] | None = None,
+) -> int:
+    """Stream existing PKs from D1 directly into a temporary DuckDB table without holding all tables in Python."""
+    aliases = select_aliases or pk_columns
+    col_defs = ", ".join(
+        f"{alias} {'BIGINT' if pk_t == 'int' else 'VARCHAR'}"
+        for alias, pk_t in zip(aliases, pk_types, strict=True)
+    )
+    con.execute(f"DROP TABLE IF EXISTS {temp_table};")
+    con.execute(f"CREATE TEMP TABLE {temp_table} ({col_defs});")
+
+    total = 0
+    for page in _iter_existing_pks_from_d1(
+        query_fn=query_fn,
+        table_name=table_name,
+        pk_columns=pk_columns,
+        pk_types=pk_types,
+        select_aliases=aliases,
+    ):
+        arrow_cols = {
+            alias: pa.array(
+                [r[idx] for r in page],
+                type=pa.int64() if pk_t == "int" else pa.string(),
+            )
+            for idx, (alias, pk_t) in enumerate(zip(aliases, pk_types, strict=True))
+        }
+        con.register("_pk_page", pa.table(arrow_cols))
+        con.execute(f"INSERT INTO {temp_table} SELECT * FROM _pk_page;")
+        con.unregister("_pk_page")
+        total += len(page)
+    return total
+
+
+def _iter_cursor_rows(cur: duckdb.DuckDBPyConnection, fetch_size: int = 1000) -> Iterator[tuple[Any, ...]]:
+    while True:
+        batch = cur.fetchmany(fetch_size)
+        if not batch:
+            break
+        yield from batch
+
+
+def _iter_byte_bounded_upserts(
     spec: TableSpec,
-    new_dir: Path,
-    prev_dir: Path | None,
-    existing_d1_pks: list[tuple[Any, ...]] | None = None,
-) -> TableDiff:
-    """Compute exact inserted+updated rows and deleted primary keys by diffing Parquet snapshots in DuckDB.
-
-    When prev_dir is None (e.g., Cloud Run without persistent GCS) and existing_d1_pks is provided,
-    computes authoritative deletes by comparing D1's existing primary keys against the new snapshot.
-    """
-    new_file = new_dir / f"{spec.name}.parquet"
-    if not new_file.exists():
-        return TableDiff(upserts=[], deletes=[])
-
-    cols_sql = ", ".join(spec.columns)
-    pk_sql = ", ".join(spec.pk_columns)
-    prev_file = (prev_dir / f"{spec.name}.parquet") if prev_dir else None
-
-    if not prev_file or not prev_file.exists():
-        upserts = con.execute(
-            f"SELECT {cols_sql} FROM read_parquet('{new_file.as_posix()}')"
-        ).fetchall()
-        deletes: list[tuple[Any, ...]] = []
-        if existing_d1_pks:
-            arrow_cols = {
-                col: pa.array(
-                    [r[idx] for r in existing_d1_pks],
-                    type=pa.int64() if pk_t == "int" else pa.string(),
-                )
-                for idx, (col, pk_t) in enumerate(zip(spec.pk_columns, spec.pk_types, strict=True))
-            }
-            con.register("_existing_d1_pks", pa.table(arrow_cols))
-            try:
-                deletes = con.execute(
-                    f"""
-                    SELECT {pk_sql} FROM _existing_d1_pks
-                    EXCEPT
-                    SELECT {pk_sql} FROM read_parquet('{new_file.as_posix()}')
-                    """
-                ).fetchall()
-            finally:
-                con.unregister("_existing_d1_pks")
-        return TableDiff(upserts=upserts, deletes=deletes)
-
-    # Inserted or updated rows: rows present in new snapshot that differ from previous snapshot
-    upserts = con.execute(
-        f"""
-        SELECT {cols_sql} FROM read_parquet('{new_file.as_posix()}')
-        EXCEPT
-        SELECT {cols_sql} FROM read_parquet('{prev_file.as_posix()}')
-        """
-    ).fetchall()
-
-    # Deleted rows: primary keys present in previous snapshot that no longer exist in new snapshot
-    deletes = con.execute(
-        f"""
-        SELECT {pk_sql} FROM read_parquet('{prev_file.as_posix()}')
-        EXCEPT
-        SELECT {pk_sql} FROM read_parquet('{new_file.as_posix()}')
-        """
-    ).fetchall()
-
-    return TableDiff(upserts=upserts, deletes=deletes)
-
-
-def _build_upsert_statements(spec: TableSpec, rows: list[tuple[Any, ...]], batch_size: int) -> list[str]:
-    """Generate in-place UPSERT statements using ON CONFLICT DO UPDATE / DO NOTHING.
-
-    Avoids INSERT OR REPLACE, which deletes parent rows and cascades FK deletes/nullification.
-    """
-    if not rows:
-        return []
+    rows: Iterator[tuple[Any, ...]],
+    max_rows: int,
+    max_bytes: int,
+) -> Iterator[tuple[str, int]]:
+    """Yield (sql_stmt, row_count) using ON CONFLICT DO UPDATE/DO NOTHING within D1's byte budget."""
     cols_sql = ", ".join(spec.columns)
     pk_sql = ", ".join(spec.pk_columns)
     non_pk_cols = [c for c in spec.columns if c not in spec.pk_columns]
     if non_pk_cols:
         update_set = ", ".join(f"{col}=excluded.{col}" for col in non_pk_cols)
-        conflict_clause = f"ON CONFLICT ({pk_sql}) DO UPDATE SET {update_set}"
+        suffix = f" ON CONFLICT ({pk_sql}) DO UPDATE SET {update_set};"
     else:
-        conflict_clause = f"ON CONFLICT ({pk_sql}) DO NOTHING"
+        suffix = f" ON CONFLICT ({pk_sql}) DO NOTHING;"
+    prefix = f"INSERT INTO {spec.name} ({cols_sql}) VALUES "
+    overhead = len(prefix.encode("utf-8")) + len(suffix.encode("utf-8"))
+    cap = min(max_bytes, D1_HARD_STATEMENT_CAP_BYTES)
 
-    stmts: list[str] = []
-    for start in range(0, len(rows), batch_size):
-        chunk = rows[start : start + batch_size]
-        values_sql = ", ".join(
-            "(" + ", ".join(_sql_literal(v) for v in row) + ")" for row in chunk
-        )
-        stmts.append(f"INSERT INTO {spec.name} ({cols_sql}) VALUES {values_sql} {conflict_clause};")
-    return stmts
+    buf: list[str] = []
+    cur_bytes = overhead
+    for row in rows:
+        tup = "(" + ", ".join(_sql_literal(v) for v in row) + ")"
+        tup_bytes = len(tup.encode("utf-8")) + (2 if buf else 0)
+        if buf and (len(buf) >= max_rows or cur_bytes + tup_bytes > cap):
+            yield prefix + ", ".join(buf) + suffix, len(buf)
+            buf = []
+            cur_bytes = overhead
+        if overhead + len(tup.encode("utf-8")) > D1_HARD_STATEMENT_CAP_BYTES:
+            raise ValueError(
+                f"Single row for table '{spec.name}' exceeds Cloudflare D1's 100 KB SQL statement limit."
+            )
+        buf.append(tup)
+        cur_bytes += tup_bytes
+    if buf:
+        yield prefix + ", ".join(buf) + suffix, len(buf)
 
 
-def _build_delete_statements(spec: TableSpec, pk_rows: list[tuple[Any, ...]], batch_size: int) -> list[str]:
-    if not pk_rows:
-        return []
-    stmts: list[str] = []
-    if len(spec.pk_columns) == 1:
-        pk_col = spec.pk_columns[0]
-        for start in range(0, len(pk_rows), batch_size):
-            chunk = pk_rows[start : start + batch_size]
-            in_list = ", ".join(_sql_literal(r[0]) for r in chunk)
-            stmts.append(f"DELETE FROM {spec.name} WHERE {pk_col} IN ({in_list});")
+def _iter_byte_bounded_deletes(
+    table_name: str,
+    pk_columns: tuple[str, ...],
+    rows: Iterator[tuple[Any, ...]],
+    max_rows: int,
+    max_bytes: int,
+) -> Iterator[tuple[str, int]]:
+    """Yield byte-bounded DELETE statements using IN (...) or SQLite row-value IN (VALUES ...)."""
+    cap = min(max_bytes, D1_HARD_STATEMENT_CAP_BYTES)
+    if len(pk_columns) == 1:
+        prefix = f"DELETE FROM {table_name} WHERE {pk_columns[0]} IN ("
+        suffix = ");"
     else:
-        for start in range(0, len(pk_rows), batch_size):
-            chunk = pk_rows[start : start + batch_size]
-            conds = []
-            for row in chunk:
-                parts = [f"{col} = {_sql_literal(val)}" for col, val in zip(spec.pk_columns, row, strict=True)]
-                conds.append("(" + " AND ".join(parts) + ")")
-            stmts.append(f"DELETE FROM {spec.name} WHERE " + " OR ".join(conds) + ";")
-    return stmts
+        lhs = "(" + ", ".join(pk_columns) + ")"
+        prefix = f"DELETE FROM {table_name} WHERE {lhs} IN (VALUES "
+        suffix = ");"
+
+    overhead = len(prefix.encode("utf-8")) + len(suffix.encode("utf-8"))
+    buf: list[str] = []
+    cur_bytes = overhead
+
+    for row in rows:
+        if len(pk_columns) == 1:
+            elem = _sql_literal(row[0])
+        else:
+            elem = "(" + ", ".join(_sql_literal(v) for v in row) + ")"
+        elem_bytes = len(elem.encode("utf-8")) + (2 if buf else 0)
+        if buf and (len(buf) >= max_rows or cur_bytes + elem_bytes > cap):
+            yield prefix + ", ".join(buf) + suffix, len(buf)
+            buf = []
+            cur_bytes = overhead
+        buf.append(elem)
+        cur_bytes += elem_bytes
+    if buf:
+        yield prefix + ", ".join(buf) + suffix, len(buf)
 
 
-def _build_rtree_statements(loc_diff: TableDiff, batch_size: int) -> tuple[list[str], list[str]]:
-    del_stmts: list[str] = []
-    if loc_diff.deletes:
-        for start in range(0, len(loc_diff.deletes), batch_size):
-            chunk = loc_diff.deletes[start : start + batch_size]
-            in_list = ", ".join(_sql_literal(r[0]) for r in chunk)
-            del_stmts.append(f"DELETE FROM locations_rtree WHERE id IN ({in_list});")
+def _iter_byte_bounded_rtree_upserts(
+    rows: Iterator[tuple[Any, ...]],
+    max_rows: int,
+    max_bytes: int,
+) -> Iterator[tuple[str, int]]:
+    prefix = "INSERT OR REPLACE INTO locations_rtree (id, min_lat, max_lat, min_lon, max_lon) VALUES "
+    suffix = ";"
+    overhead = len(prefix.encode("utf-8")) + len(suffix.encode("utf-8"))
+    cap = min(max_bytes, D1_HARD_STATEMENT_CAP_BYTES)
 
-    upsert_stmts: list[str] = []
-    if loc_diff.upserts:
+    buf: list[str] = []
+    cur_bytes = overhead
+    for row in rows:
         # locations columns: id=0, lat=8, lon=9
-        for start in range(0, len(loc_diff.upserts), batch_size):
-            chunk = loc_diff.upserts[start : start + batch_size]
-            values_sql = ", ".join(
-                f"({int(r[0])}, {float(r[8])}, {float(r[8])}, {float(r[9])}, {float(r[9])})"
-                for r in chunk
-            )
-            upsert_stmts.append(
-                f"INSERT OR REPLACE INTO locations_rtree (id, min_lat, max_lat, min_lon, max_lon) "
-                f"VALUES {values_sql};"
-            )
-    return del_stmts, upsert_stmts
+        tup = f"({int(row[0])}, {float(row[8])}, {float(row[8])}, {float(row[9])}, {float(row[9])})"
+        tup_bytes = len(tup.encode("utf-8")) + (2 if buf else 0)
+        if buf and (len(buf) >= max_rows or cur_bytes + tup_bytes > cap):
+            yield prefix + ", ".join(buf) + suffix, len(buf)
+            buf = []
+            cur_bytes = overhead
+        buf.append(tup)
+        cur_bytes += tup_bytes
+    if buf:
+        yield prefix + ", ".join(buf) + suffix, len(buf)
 
 
-def _build_fts_statements(fts_diff: TableDiff, batch_size: int) -> list[str]:
-    stmts: list[str] = []
-    # Delete removed AND updated rowids before re-inserting into FTS5
-    ids_to_delete: list[int] = [int(r[0]) for r in fts_diff.deletes] + [int(r[0]) for r in fts_diff.upserts]
-    unique_ids = sorted(set(ids_to_delete))
-    for start in range(0, len(unique_ids), batch_size):
-        chunk = unique_ids[start : start + batch_size]
-        in_list = ", ".join(str(i) for i in chunk)
-        stmts.append(f"DELETE FROM name_fts WHERE rowid IN ({in_list});")
+def _iter_atomic_fts_upsert_batches(
+    rows: Iterator[tuple[Any, ...]],
+    max_rows: int,
+    max_bytes: int,
+) -> Iterator[tuple[list[str], int]]:
+    """Yield paired [DELETE FROM name_fts ..., INSERT INTO name_fts ...] statements for one atomic chunk.
 
-    for start in range(0, len(fts_diff.upserts), batch_size):
-        chunk = fts_diff.upserts[start : start + batch_size]
-        values_sql = ", ".join(
+    Pairing DELETE and INSERT for the same rowids in a single D1 request ensures HTTP retries are
+    strictly idempotent and can never fail with `UNIQUE constraint failed: name_fts.rowid`.
+    """
+    insert_prefix = (
+        "INSERT INTO name_fts (rowid, location_id, org_name, location_name, practitioner_names, city, state, zip) VALUES "
+    )
+    cap = min(max_bytes, D1_HARD_STATEMENT_CAP_BYTES)
+    overhead = len(insert_prefix.encode("utf-8")) + 64  # room for DELETE prefix
+
+    ids_buf: list[str] = []
+    vals_buf: list[str] = []
+    cur_bytes = overhead
+
+    for r in rows:
+        rid = str(int(r[0]))
+        tup = (
             "("
             + ", ".join(
                 [
-                    str(int(r[0])),  # rowid
-                    str(int(r[0])),  # location_id
-                    _sql_literal(r[1]),  # org_name
-                    _sql_literal(r[2]),  # location_name
-                    _sql_literal(r[3]),  # practitioner_names
-                    _sql_literal(r[4]),  # city
-                    _sql_literal(r[5]),  # state
-                    _sql_literal(r[6]),  # zip
+                    rid,
+                    rid,
+                    _sql_literal(r[1]),
+                    _sql_literal(r[2]),
+                    _sql_literal(r[3]),
+                    _sql_literal(r[4]),
+                    _sql_literal(r[5]),
+                    _sql_literal(r[6]),
                 ]
             )
             + ")"
-            for r in chunk
         )
-        stmts.append(
-            "INSERT INTO name_fts (rowid, location_id, org_name, location_name, practitioner_names, city, state, zip) "
-            f"VALUES {values_sql};"
-        )
-    return stmts
+        added_bytes = len(tup.encode("utf-8")) + len(rid) + 4
+        if vals_buf and (len(vals_buf) >= max_rows or cur_bytes + added_bytes > cap):
+            del_stmt = f"DELETE FROM name_fts WHERE rowid IN ({', '.join(ids_buf)});"
+            ins_stmt = f"{insert_prefix}{', '.join(vals_buf)};"
+            yield [del_stmt, ins_stmt], len(vals_buf)
+            ids_buf = []
+            vals_buf = []
+            cur_bytes = overhead
+        if overhead + added_bytes > D1_HARD_STATEMENT_CAP_BYTES:
+            raise ValueError(
+                f"Single name_fts row (location_id={rid}) exceeds Cloudflare D1's 100 KB SQL statement limit."
+            )
+        ids_buf.append(rid)
+        vals_buf.append(tup)
+        cur_bytes += added_bytes
+
+    if vals_buf:
+        del_stmt = f"DELETE FROM name_fts WHERE rowid IN ({', '.join(ids_buf)});"
+        ins_stmt = f"{insert_prefix}{', '.join(vals_buf)};"
+        yield [del_stmt, ins_stmt], len(vals_buf)
 
 
 def resolve_or_create_d1_database(
@@ -318,7 +407,7 @@ def resolve_or_create_d1_database(
     database_name: str = "cmssearch",
     explicit_id: str = "",
 ) -> str:
-    """Return explicit_id if set; otherwise look up or create the named Cloudflare D1 database."""
+    """Return explicit_id if set; otherwise look up (paginated) or create the named Cloudflare D1 database."""
     if explicit_id:
         return explicit_id
     if not (account_id and api_token):
@@ -333,20 +422,37 @@ def resolve_or_create_d1_database(
     }
 
     with httpx.Client(timeout=30.0) as client:
-        resp = client.get(base, headers=headers, params={"name": database_name})
-        resp.raise_for_status()
-        body = resp.json()
-        for item in body.get("result") or []:
-            if str(item.get("name", "")).strip().lower() == database_name.lower():
-                uuid = str(item.get("uuid") or item.get("id") or "").strip()
-                if uuid:
-                    logger.info("Auto-discovered Cloudflare D1 database '%s' (%s)", database_name, uuid)
-                    return uuid
+        page = 1
+        while True:
+            resp = client.get(
+                base,
+                headers=headers,
+                params={"name": database_name, "page": page, "per_page": 50},
+            )
+            resp.raise_for_status()
+            body = resp.json()
+            if not body.get("success", False):
+                raise RuntimeError(f"Cloudflare D1 list error: {body.get('errors')}")
+            items = body.get("result") or []
+            for item in items:
+                if str(item.get("name", "")).strip().lower() == database_name.lower():
+                    uuid = str(item.get("uuid") or item.get("id") or "").strip()
+                    if uuid:
+                        logger.info("Auto-discovered Cloudflare D1 database '%s' (%s)", database_name, uuid)
+                        return uuid
+            result_info = body.get("result_info") or {}
+            total_pages = int(result_info.get("total_pages") or 1)
+            if page >= total_pages or not items:
+                break
+            page += 1
 
         logger.info("Cloudflare D1 database '%s' not found; creating it...", database_name)
         create_resp = client.post(base, headers=headers, json={"name": database_name})
         create_resp.raise_for_status()
-        created = create_resp.json().get("result") or {}
+        create_body = create_resp.json()
+        if not create_body.get("success", False):
+            raise RuntimeError(f"Cloudflare D1 create error: {create_body.get('errors')}")
+        created = create_body.get("result") or {}
         uuid = str(created.get("uuid") or created.get("id") or "").strip()
         if not uuid:
             raise RuntimeError(f"Failed to create Cloudflare D1 database '{database_name}': {create_resp.text}")
@@ -354,36 +460,48 @@ def resolve_or_create_d1_database(
         return uuid
 
 
-def ensure_remote_d1_schema(client: "CloudflareD1Client", migration_path: Path | None = None) -> None:
-    """Idempotently apply migrations/0001_init.sql to remote D1 and ensure release_meta has pages_deployed_hash."""
-    mig = migration_path or (REPO_ROOT / "migrations" / "0001_init.sql")
-    check = client.execute_sql(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='release_meta';"
-    )
-    rows = (check.get("result") or [{}])[0].get("results") or []
-    if not rows:
-        logger.info("Bootstrapping remote Cloudflare D1 schema from %s...", mig.name)
-        raw_sql = mig.read_text(encoding="utf-8")
-        stmts: list[str] = []
-        buf: list[str] = []
-        for line in raw_sql.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("--"):
-                continue
-            buf.append(line)
-            if stripped.endswith(";"):
-                stmt = "\n".join(buf).strip()
-                buf = []
-                if not stmt.upper().startswith("PRAGMA "):
-                    stmts.append(stmt)
-        for stmt in stmts:
-            client.execute_sql(stmt)
-        logger.info("Applied %d initial schema statements to remote Cloudflare D1.", len(stmts))
-        return
+def ensure_remote_d1_schema(client: "CloudflareD1Client", migrations_dir: Path | None = None) -> None:
+    """Idempotently apply all migrations/*.sql in sorted order so partial bootstraps self-heal."""
+    mig_dir = migrations_dir or (REPO_ROOT / "migrations")
+    mig_files = sorted(mig_dir.glob("*.sql"))
 
-    # Upgrade path for pre-existing databases lacking pages_deployed_hash / sync_in_progress
-    cols_res = client.execute_sql("PRAGMA table_info(release_meta);")
-    col_rows = (cols_res.get("result") or [{}])[0].get("results") or []
+    # Check whether core tables, virtual tables, and newest index all exist
+    existing = client.query_rows(
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'index');"
+    )
+    existing_names = {str(r.get("name", "")) for r in existing}
+    required_objects = {
+        "organizations",
+        "locations",
+        "practitioners",
+        "location_practitioners",
+        "specialties",
+        "location_specialties",
+        "insurance_plans",
+        "networks",
+        "plan_networks",
+        "location_networks",
+        "release_meta",
+        "locations_rtree",
+        "name_fts",
+        "idx_location_specialties_spec_loc",
+        "idx_location_networks_net_loc",
+        "idx_locations_zip",
+        "idx_location_practitioners_prac",
+    }
+
+    if not required_objects.issubset(existing_names):
+        logger.info(
+            "Applying idempotent schema migrations from %s (missing: %s)...",
+            mig_dir,
+            sorted(required_objects - existing_names),
+        )
+        for mig in mig_files:
+            for stmt in _split_sql_statements(mig.read_text(encoding="utf-8")):
+                client.execute_sql(stmt)
+
+    # Upgrade path for pre-existing release_meta lacking newer tracking columns
+    col_rows = client.query_rows("PRAGMA table_info(release_meta);")
     col_names = {str(r.get("name", "")) for r in col_rows}
     if "pages_deployed_hash" not in col_names:
         client.execute_sql(
@@ -408,24 +526,20 @@ def _ensure_local_release_meta_column(sql_con: sqlite3.Connection) -> None:
 
 
 def fetch_remote_d1_release_meta(client: "CloudflareD1Client") -> dict[str, Any] | None:
-    """Read active release_date, manifest_hash, pages_deployed_hash, and sync_in_progress from remote D1."""
-    try:
-        res = client.execute_sql(
-            "SELECT release_date, manifest_hash, pages_deployed_hash, sync_in_progress "
-            "FROM release_meta WHERE id = 1;"
-        )
-        rows = (res.get("result") or [{}])[0].get("results") or []
-        if rows:
-            row = rows[0]
-            return {
-                "release_date": str(row.get("release_date") or ""),
-                "manifest_hash": str(row.get("manifest_hash") or ""),
-                "pages_deployed_hash": str(row.get("pages_deployed_hash") or ""),
-                "sync_in_progress": bool(int(row.get("sync_in_progress") or 0)),
-            }
-    except Exception:
+    """Read active release_meta from remote D1. Propagates API/network errors instead of masking outages."""
+    rows = client.query_rows(
+        "SELECT release_date, manifest_hash, pages_deployed_hash, sync_in_progress "
+        "FROM release_meta WHERE id = 1;"
+    )
+    if not rows:
         return None
-    return None
+    row = rows[0]
+    return {
+        "release_date": str(row.get("release_date") or ""),
+        "manifest_hash": str(row.get("manifest_hash") or ""),
+        "pages_deployed_hash": str(row.get("pages_deployed_hash") or ""),
+        "sync_in_progress": bool(int(row.get("sync_in_progress") or 0)),
+    }
 
 
 def fetch_local_d1_release_meta(explicit_path: Path | None = None) -> dict[str, Any] | None:
@@ -484,15 +598,15 @@ def mark_pages_deployed_in_d1(manifest: ReleaseManifest, config: IngestConfig) -
 
 
 class CloudflareD1Client:
-    """Rate-limited Cloudflare D1 HTTP API client with exponential backoff and retry."""
+    """Rate-limited Cloudflare D1 HTTP API client respecting Cloudflare's 4 req/s cap and Retry-After."""
 
     def __init__(
         self,
         account_id: str,
         api_token: str,
         database_id: str,
-        requests_per_second: float = 8.0,
-        max_retries: int = 6,
+        requests_per_second: float = 3.5,
+        max_retries: int = 10,
     ) -> None:
         if not (account_id and api_token and database_id):
             raise ValueError(
@@ -504,13 +618,22 @@ class CloudflareD1Client:
             "Authorization": f"Bearer {api_token}",
             "Content-Type": "application/json",
         }
-        self.min_interval = 1.0 / max(requests_per_second, 0.5)
+        self.min_interval = 1.0 / max(requests_per_second, 0.25)
         self.max_retries = max_retries
         self._last_req = 0.0
         self._client = httpx.Client(timeout=60.0)
 
     def close(self) -> None:
         self._client.close()
+
+    def _parse_retry_after(self, resp: httpx.Response) -> float | None:
+        raw = resp.headers.get("Retry-After")
+        if not raw:
+            return None
+        try:
+            return max(0.5, min(300.0, float(raw.strip())))
+        except ValueError:
+            return None
 
     def execute_sql(self, sql: str) -> dict[str, Any]:
         elapsed = time.monotonic() - self._last_req
@@ -522,22 +645,41 @@ class CloudflareD1Client:
             try:
                 resp = self._client.post(self.url, headers=self.headers, json={"sql": sql})
                 if resp.status_code == 429 or resp.status_code >= 500:
-                    raise httpx.HTTPStatusError(
-                        f"Transient Cloudflare D1 HTTP {resp.status_code}: {resp.text[:300]}",
-                        request=resp.request,
-                        response=resp,
+                    retry_after = self._parse_retry_after(resp)
+                    if attempt >= self.max_retries:
+                        resp.raise_for_status()
+                    backoff = (
+                        retry_after
+                        if retry_after is not None
+                        else min(90.0, (2.0**attempt) * 1.0) + random.uniform(0.0, 0.5)
                     )
+                    logger.warning(
+                        "Transient Cloudflare D1 HTTP %d (attempt %d/%d); retrying in %.2fs",
+                        resp.status_code,
+                        attempt + 1,
+                        self.max_retries,
+                        backoff,
+                    )
+                    time.sleep(backoff)
+                    continue
+
+                # Permanent 4xx errors fail immediately without futile retries
                 resp.raise_for_status()
                 body = resp.json()
                 if not body.get("success", False):
                     raise RuntimeError(f"Cloudflare D1 API error: {body.get('errors')}")
+                for idx, item in enumerate(body.get("result") or []):
+                    if isinstance(item, dict) and item.get("success") is False:
+                        raise RuntimeError(
+                            f"Cloudflare D1 statement {idx} failed: {item.get('error') or item}"
+                        )
                 return body
-            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            except httpx.TransportError as exc:
                 if attempt >= self.max_retries:
                     raise
-                backoff = min(30.0, (2.0**attempt) * 0.5) + random.uniform(0.0, 0.4)
+                backoff = min(90.0, (2.0**attempt) * 1.0) + random.uniform(0.0, 0.5)
                 logger.warning(
-                    "D1 request failed (attempt %d/%d): %s; retrying in %.2fs",
+                    "D1 transport error (attempt %d/%d): %s; retrying in %.2fs",
                     attempt + 1,
                     self.max_retries,
                     exc,
@@ -549,6 +691,61 @@ class CloudflareD1Client:
     def query_rows(self, sql: str) -> list[dict[str, Any]]:
         body = self.execute_sql(sql)
         return list((body.get("result") or [{}])[0].get("results") or [])
+
+
+class _BatchExecutor:
+    """Executes SQL statements in byte-bounded chunks on remote D1 or directly in a local SQLite txn."""
+
+    def __init__(
+        self,
+        local_con: sqlite3.Connection | None,
+        remote_client: CloudflareD1Client | None,
+        max_chunk_bytes: int = 60_000,
+        max_chunk_stmts: int = 20,
+    ) -> None:
+        self.local_con = local_con
+        self.remote_client = remote_client
+        self.max_chunk_bytes = max_chunk_bytes
+        self.max_chunk_stmts = max_chunk_stmts
+        self._buf: list[str] = []
+        self._buf_bytes = 0
+        self.statements_executed = 0
+        self.api_calls = 0
+
+    def add(self, stmt: str) -> None:
+        self.statements_executed += 1
+        if self.local_con is not None:
+            self.local_con.execute(stmt)
+            return
+        stmt_bytes = len(stmt.encode("utf-8")) + 1
+        if self._buf and (
+            self._buf_bytes + stmt_bytes > self.max_chunk_bytes
+            or len(self._buf) >= self.max_chunk_stmts
+        ):
+            self.flush()
+        self._buf.append(stmt)
+        self._buf_bytes += stmt_bytes
+
+    def execute_atomic_group(self, stmts: list[str]) -> None:
+        """Execute a small group of statements (e.g., FTS5 DELETE + INSERT) together in one request."""
+        self.statements_executed += len(stmts)
+        if self.local_con is not None:
+            for s in stmts:
+                self.local_con.execute(s)
+            return
+        self.flush()
+        assert self.remote_client is not None
+        self.remote_client.execute_sql("\n".join(stmts))
+        self.api_calls += 1
+
+    def flush(self) -> None:
+        if not self._buf:
+            return
+        assert self.remote_client is not None
+        self.remote_client.execute_sql("\n".join(self._buf))
+        self.api_calls += 1
+        self._buf = []
+        self._buf_bytes = 0
 
 
 def find_local_wrangler_d1_sqlite(explicit_path: Path | None = None) -> Path:
@@ -565,21 +762,87 @@ def find_local_wrangler_d1_sqlite(explicit_path: Path | None = None) -> Path:
     return candidates[0]
 
 
+def _diff_delete_cursor(
+    con: duckdb.DuckDBPyConnection,
+    spec: TableSpec,
+    new_dir: Path,
+    prev_dir: Path | None,
+    reconcile_table: str | None = None,
+) -> duckdb.DuckDBPyConnection | None:
+    new_file = new_dir / f"{spec.name}.parquet"
+    if not new_file.exists():
+        return None
+    pk_sql = ", ".join(spec.pk_columns)
+    prev_file = (prev_dir / f"{spec.name}.parquet") if prev_dir else None
+
+    if prev_file and prev_file.exists():
+        return con.execute(
+            f"""
+            SELECT {pk_sql} FROM read_parquet('{prev_file.as_posix()}')
+            EXCEPT
+            SELECT {pk_sql} FROM read_parquet('{new_file.as_posix()}')
+            """
+        )
+    if reconcile_table:
+        return con.execute(
+            f"""
+            SELECT {pk_sql} FROM {reconcile_table}
+            EXCEPT
+            SELECT {pk_sql} FROM read_parquet('{new_file.as_posix()}')
+            """
+        )
+    return None
+
+
+def _diff_upsert_cursor(
+    con: duckdb.DuckDBPyConnection,
+    spec: TableSpec,
+    new_dir: Path,
+    prev_dir: Path | None,
+) -> duckdb.DuckDBPyConnection | None:
+    new_file = new_dir / f"{spec.name}.parquet"
+    if not new_file.exists():
+        return None
+    cols_sql = ", ".join(spec.columns)
+    prev_file = (prev_dir / f"{spec.name}.parquet") if prev_dir else None
+    if prev_file and prev_file.exists():
+        return con.execute(
+            f"""
+            SELECT {cols_sql} FROM read_parquet('{new_file.as_posix()}')
+            EXCEPT
+            SELECT {cols_sql} FROM read_parquet('{prev_file.as_posix()}')
+            """
+        )
+    return con.execute(f"SELECT {cols_sql} FROM read_parquet('{new_file.as_posix()}')")
+
+
 def apply_diff_to_d1(
     new_snapshot_dir: Path,
     prev_snapshot_dir: Path | None,
     manifest: ReleaseManifest,
     config: IngestConfig,
 ) -> dict[str, Any]:
-    """Diff snapshots in DuckDB (or reconcile directly against D1 PKs when no prior snapshot exists)
-    and apply batched in-place upserts/deletes + release_meta to remote or local D1.
-    """
-    existing_pks_by_table: dict[str, list[tuple[Any, ...]]] = {}
-    reconciled_from_d1 = False
+    """Stream Parquet diffs table-by-table from DuckDB directly into byte-bounded D1 batches.
 
-    # Open target D1 connection/client up front so snapshot-less runs can reconcile existing PKs
+    Memory stays strictly O(batch_size) regardless of national table size.
+    """
     local_con: sqlite3.Connection | None = None
     remote_client: CloudflareD1Client | None = None
+    duck_con = duckdb.connect(":memory:")
+    duck_tmp = config.work_dir / "duckdb_diff_tmp"
+    duck_tmp.mkdir(parents=True, exist_ok=True)
+    duck_con.execute(f"SET memory_limit = '{config.duckdb_memory_limit}';")
+    duck_con.execute("SET preserve_insertion_order = false;")
+    duck_con.execute(f"SET temp_directory = '{duck_tmp.as_posix()}';")
+
+    batch_size = max(1, config.d1_batch_size)
+    max_stmt_bytes = max(8_000, min(config.d1_max_statement_bytes, D1_HARD_STATEMENT_CAP_BYTES))
+    reconciled_from_d1 = False
+
+    table_stats: dict[str, dict[str, int]] = {
+        spec.name: {"upserts": 0, "deletes": 0} for spec in TABLE_SPECS
+    }
+    fts_stats = {"upserts": 0, "deletes": 0}
 
     try:
         if config.local_d1:
@@ -587,6 +850,7 @@ def apply_diff_to_d1(
             local_con = sqlite3.connect(str(sqlite_path))
             local_con.row_factory = sqlite3.Row
             _ensure_local_release_meta_column(local_con)
+            local_con.execute("PRAGMA foreign_keys = ON;")
 
             def query_fn(sql: str) -> list[dict[str, Any]]:
                 assert local_con is not None
@@ -600,128 +864,156 @@ def apply_diff_to_d1(
             )
             query_fn = remote_client.query_rows
 
-        if prev_snapshot_dir is None:
-            # No prior Parquet snapshot (e.g., Cloud Run without GCS): reconcile against existing D1 PKs
-            for spec in TABLE_SPECS:
-                pks = _fetch_existing_pks_from_d1(query_fn, spec)
-                if pks:
-                    existing_pks_by_table[spec.name] = pks
+        executor = _BatchExecutor(local_con=local_con, remote_client=remote_client)
+
+        def _run_all_phases() -> None:
+            nonlocal reconciled_from_d1
+
+            # Mark remote D1 sync_in_progress=1 BEFORE any mutation (using release_date='unseeded' on fresh DB)
+            if remote_client is not None:
+                remote_client.execute_sql(
+                    "INSERT INTO release_meta (id, release_date, manifest_hash, updated_at, pages_deployed_hash, sync_in_progress) "
+                    "VALUES (1, 'unseeded', '', '', '', 1) "
+                    "ON CONFLICT (id) DO UPDATE SET sync_in_progress = 1;"
+                )
+                executor.api_calls += 1
+
+            loc_spec = next(s for s in TABLE_SPECS if s.name == "locations")
+            new_loc_parquet = new_snapshot_dir / "locations.parquet"
+
+            # Phase 1: Delete stale virtual-table rows (locations_rtree & name_fts) BEFORE deleting locations
+            if prev_snapshot_dir is None:
+                rtree_existing = _populate_duckdb_existing_pks(
+                    duck_con, "_d1_rtree_pks", query_fn, "locations_rtree", ("id",), ("int",)
+                )
+                if rtree_existing > 0:
                     reconciled_from_d1 = True
-            if reconciled_from_d1:
-                logger.info(
-                    "No prior Parquet snapshot available; reconciling deletes directly against existing D1 primary keys."
-                )
+                    cur = duck_con.execute(
+                        f"SELECT id FROM _d1_rtree_pks EXCEPT SELECT id FROM read_parquet('{new_loc_parquet.as_posix()}')"
+                    )
+                    for stmt, _cnt in _iter_byte_bounded_deletes(
+                        "locations_rtree", ("id",), _iter_cursor_rows(cur), batch_size, max_stmt_bytes
+                    ):
+                        executor.add(stmt)
+                duck_con.execute("DROP TABLE IF EXISTS _d1_rtree_pks;")
 
-        con = duckdb.connect(":memory:")
-        try:
-            diffs: dict[str, TableDiff] = {}
-            for spec in TABLE_SPECS:
-                diffs[spec.name] = compute_table_diff(
-                    con,
-                    spec,
-                    new_snapshot_dir,
-                    prev_snapshot_dir,
-                    existing_d1_pks=existing_pks_by_table.get(spec.name),
+                fts_existing = _populate_duckdb_existing_pks(
+                    duck_con,
+                    "_d1_fts_pks",
+                    query_fn,
+                    "name_fts",
+                    ("rowid",),
+                    ("int",),
+                    select_aliases=("id",),
                 )
-            # For FTS5, stale location IDs match deleted locations when reconciling without a snapshot
-            fts_existing_pks = existing_pks_by_table.get("locations")
-            if fts_existing_pks is not None:
-                fts_diff = compute_table_diff(
-                    con,
-                    FTS_SPEC,
-                    new_snapshot_dir,
-                    prev_snapshot_dir,
-                    existing_d1_pks=fts_existing_pks,
-                )
+                if fts_existing > 0:
+                    reconciled_from_d1 = True
+                    cur = duck_con.execute(
+                        f"SELECT id FROM _d1_fts_pks EXCEPT SELECT id FROM read_parquet('{new_loc_parquet.as_posix()}')"
+                    )
+                    for stmt, cnt in _iter_byte_bounded_deletes(
+                        "name_fts", ("rowid",), _iter_cursor_rows(cur), batch_size, max_stmt_bytes
+                    ):
+                        executor.add(stmt)
+                        fts_stats["deletes"] += cnt
+                duck_con.execute("DROP TABLE IF EXISTS _d1_fts_pks;")
             else:
-                fts_diff = compute_table_diff(con, FTS_SPEC, new_snapshot_dir, prev_snapshot_dir)
-        finally:
-            con.close()
+                cur = _diff_delete_cursor(duck_con, loc_spec, new_snapshot_dir, prev_snapshot_dir)
+                if cur is not None:
+                    for stmt, _cnt in _iter_byte_bounded_deletes(
+                        "locations_rtree", ("id",), _iter_cursor_rows(cur), batch_size, max_stmt_bytes
+                    ):
+                        executor.add(stmt)
+                cur = _diff_delete_cursor(duck_con, FTS_SPEC, new_snapshot_dir, prev_snapshot_dir)
+                if cur is not None:
+                    for stmt, cnt in _iter_byte_bounded_deletes(
+                        "name_fts", ("rowid",), _iter_cursor_rows(cur), batch_size, max_stmt_bytes
+                    ):
+                        executor.add(stmt)
+                        fts_stats["deletes"] += cnt
 
-        batch_size = max(1, config.d1_batch_size)
-        statements: list[str] = []
+            # Phase 2: Relational deletes in reverse FK order (child -> parent), streaming one table at a time
+            for spec in reversed(TABLE_SPECS):
+                reconcile_tbl: str | None = None
+                if prev_snapshot_dir is None:
+                    tmp_tbl = f"_d1_pks_{spec.name}"
+                    existing_cnt = _populate_duckdb_existing_pks(
+                        duck_con, tmp_tbl, query_fn, spec.name, spec.pk_columns, spec.pk_types
+                    )
+                    if existing_cnt > 0:
+                        reconciled_from_d1 = True
+                        reconcile_tbl = tmp_tbl
+                cur = _diff_delete_cursor(duck_con, spec, new_snapshot_dir, prev_snapshot_dir, reconcile_tbl)
+                if cur is not None:
+                    for stmt, cnt in _iter_byte_bounded_deletes(
+                        spec.name, spec.pk_columns, _iter_cursor_rows(cur), batch_size, max_stmt_bytes
+                    ):
+                        executor.add(stmt)
+                        table_stats[spec.name]["deletes"] += cnt
+                if reconcile_tbl:
+                    duck_con.execute(f"DROP TABLE IF EXISTS {reconcile_tbl};")
 
-        # 1. R*Tree deletes for removed locations
-        rtree_dels, rtree_upserts = _build_rtree_statements(diffs["locations"], batch_size)
-        statements.extend(rtree_dels)
+            # Phase 3: Relational in-place upserts in FK order (parent -> child) using ON CONFLICT DO UPDATE
+            for spec in TABLE_SPECS:
+                cur = _diff_upsert_cursor(duck_con, spec, new_snapshot_dir, prev_snapshot_dir)
+                if cur is not None:
+                    for stmt, cnt in _iter_byte_bounded_upserts(
+                        spec, _iter_cursor_rows(cur), batch_size, max_stmt_bytes
+                    ):
+                        executor.add(stmt)
+                        table_stats[spec.name]["upserts"] += cnt
 
-        # 2. Relational deletes in reverse FK order (child -> parent)
-        for spec in reversed(TABLE_SPECS):
-            statements.extend(_build_delete_statements(spec, diffs[spec.name].deletes, batch_size))
+            # Phase 4: R*Tree upserts for new/updated locations
+            loc_upsert_cur = _diff_upsert_cursor(duck_con, loc_spec, new_snapshot_dir, prev_snapshot_dir)
+            if loc_upsert_cur is not None:
+                for stmt, _cnt in _iter_byte_bounded_rtree_upserts(
+                    _iter_cursor_rows(loc_upsert_cur), batch_size, max_stmt_bytes
+                ):
+                    executor.add(stmt)
 
-        # 3. Relational in-place upserts in FK order (parent -> child) using ON CONFLICT DO UPDATE
-        for spec in TABLE_SPECS:
-            statements.extend(_build_upsert_statements(spec, diffs[spec.name].upserts, batch_size))
+            # Phase 5: Atomic FTS5 upserts (DELETE + INSERT paired per batch for retry idempotency)
+            fts_upsert_cur = _diff_upsert_cursor(duck_con, FTS_SPEC, new_snapshot_dir, prev_snapshot_dir)
+            if fts_upsert_cur is not None:
+                for stmt_group, cnt in _iter_atomic_fts_upsert_batches(
+                    _iter_cursor_rows(fts_upsert_cur), batch_size, max_stmt_bytes
+                ):
+                    executor.execute_atomic_group(stmt_group)
+                    fts_stats["upserts"] += cnt
 
-        # 4. R*Tree upserts for new/updated locations
-        statements.extend(rtree_upserts)
+            # Phase 6: Update release_meta LAST (clears sync_in_progress=0; pages_deployed_hash stays '')
+            updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            executor.add(
+                "INSERT INTO release_meta (id, release_date, manifest_hash, updated_at, pages_deployed_hash, sync_in_progress) "
+                f"VALUES (1, {_sql_literal(manifest.release_date)}, {_sql_literal(manifest.manifest_hash)}, "
+                f"{_sql_literal(updated_at)}, '', 0) "
+                "ON CONFLICT (id) DO UPDATE SET "
+                "release_date=excluded.release_date, manifest_hash=excluded.manifest_hash, "
+                "updated_at=excluded.updated_at, pages_deployed_hash='', sync_in_progress=0;"
+            )
+            executor.flush()
 
-        # 5. FTS5 index sync (delete-before-insert)
-        statements.extend(_build_fts_statements(fts_diff, batch_size))
-
-        # 6. Update release_meta LAST (clears sync_in_progress=0; pages_deployed_hash stays '' until Pages succeeds)
-        updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        statements.append(
-            "INSERT INTO release_meta (id, release_date, manifest_hash, updated_at, pages_deployed_hash, sync_in_progress) "
-            f"VALUES (1, {_sql_literal(manifest.release_date)}, {_sql_literal(manifest.manifest_hash)}, "
-            f"{_sql_literal(updated_at)}, '', 0) "
-            "ON CONFLICT (id) DO UPDATE SET "
-            "release_date=excluded.release_date, manifest_hash=excluded.manifest_hash, "
-            "updated_at=excluded.updated_at, pages_deployed_hash='', sync_in_progress=0;"
-        )
+        if local_con is not None:
+            with local_con:
+                _run_all_phases()
+        else:
+            _run_all_phases()
 
         summary: dict[str, Any] = {
-            "tables": {
-                name: {"upserts": len(d.upserts), "deletes": len(d.deletes)} for name, d in diffs.items()
-            },
-            "name_fts": {"upserts": len(fts_diff.upserts), "deletes": len(fts_diff.deletes)},
+            "tables": table_stats,
+            "name_fts": fts_stats,
             "reconciled_from_d1": reconciled_from_d1,
-            "statements_total": len(statements),
+            "statements_total": executor.statements_executed,
             "target": "local_sqlite" if config.local_d1 else "cloudflare_d1_api",
         }
-
         if config.local_d1:
-            assert local_con is not None
-            logger.info("Applying %d SQL statements to local D1 SQLite with foreign_keys=ON...", len(statements))
-            local_con.execute("PRAGMA foreign_keys = ON;")
-            with local_con:
-                for stmt in statements:
-                    local_con.execute(stmt)
             summary["sqlite_path"] = str(find_local_wrangler_d1_sqlite(config.local_d1_sqlite_path))
         else:
-            assert remote_client is not None
-            logger.info(
-                "Applying %d batched SQL statements to Cloudflare D1 database %s...",
-                len(statements),
-                config.cloudflare_d1_database_id,
-            )
-            # Invalidate snapshot trust in D1 BEFORE applying any remote mutation batches so
-            # an interrupted multi-request sync forces full reconciliation on the next run.
-            remote_client.execute_sql(
-                "INSERT INTO release_meta (id, release_date, manifest_hash, updated_at, pages_deployed_hash, sync_in_progress) "
-                "VALUES (1, '', '', '', '', 1) "
-                "ON CONFLICT (id) DO UPDATE SET sync_in_progress = 1;"
-            )
-            chunk_buf: list[str] = []
-            chunk_bytes = 0
-            api_calls = 1
-            for stmt in statements:
-                stmt_len = len(stmt.encode("utf-8"))
-                if chunk_buf and (chunk_bytes + stmt_len > 60_000 or len(chunk_buf) >= 20):
-                    remote_client.execute_sql("\n".join(chunk_buf))
-                    api_calls += 1
-                    chunk_buf = []
-                    chunk_bytes = 0
-                chunk_buf.append(stmt)
-                chunk_bytes += stmt_len
-            if chunk_buf:
-                remote_client.execute_sql("\n".join(chunk_buf))
-                api_calls += 1
-            summary["api_calls"] = api_calls
+            summary["api_calls"] = executor.api_calls
 
         logger.info("D1 sync complete: %s", summary)
         return summary
     finally:
+        duck_con.close()
         if local_con is not None:
             local_con.close()
         if remote_client is not None:

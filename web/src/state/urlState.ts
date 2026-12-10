@@ -26,53 +26,57 @@ function parseIntList(raw: string | null): number[] {
     .filter((n) => Number.isSafeInteger(n) && n > 0);
 }
 
+function parseBoundedNumber(
+  qs: URLSearchParams,
+  key: string,
+  min: number,
+  max: number,
+): number | null {
+  const raw = qs.get(key);
+  if (raw === null || raw.trim() === "") return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < min || num > max) return null;
+  return num;
+}
+
 export function readStateFromUrl(): AppFilterState {
   const qs = new URLSearchParams(window.location.search);
 
-  const lat = Number(qs.get("lat"));
-  const lon = Number(qs.get("lon"));
-  const zoom = Number(qs.get("z"));
-  const originLat = Number(qs.get("olat"));
-  const originLon = Number(qs.get("olon"));
-  const radius = Number(qs.get("radius"));
-  const locId = Number(qs.get("loc"));
+  const lat = parseBoundedNumber(qs, "lat", -85, 85);
+  const lon = parseBoundedNumber(qs, "lon", -180, 180);
+  const zoom = parseBoundedNumber(qs, "z", 3, 18);
+  const originLat = parseBoundedNumber(qs, "olat", -90, 90);
+  const originLon = parseBoundedNumber(qs, "olon", -180, 180);
+  const radius = parseBoundedNumber(qs, "radius", 0, 100);
+  const locId = parseBoundedNumber(qs, "loc", 1, Number.MAX_SAFE_INTEGER);
 
   const rawType = (qs.get("type") ?? "all").toLowerCase();
   const providerType =
     rawType === "organization" || rawType === "individual" ? rawType : "all";
 
   return {
-    lat: Number.isFinite(lat) && qs.has("lat") ? lat : DEFAULT_STATE.lat,
-    lon: Number.isFinite(lon) && qs.has("lon") ? lon : DEFAULT_STATE.lon,
-    zoom: Number.isFinite(zoom) && qs.has("z") ? zoom : DEFAULT_STATE.zoom,
+    lat: lat ?? DEFAULT_STATE.lat,
+    lon: lon ?? DEFAULT_STATE.lon,
+    zoom: zoom ?? DEFAULT_STATE.zoom,
     zip: (qs.get("zip") ?? "").trim(),
-    originLat: Number.isFinite(originLat) && qs.has("olat") ? originLat : null,
-    originLon: Number.isFinite(originLon) && qs.has("olon") ? originLon : null,
-    radiusMiles: Number.isFinite(radius) && qs.has("radius") ? radius : DEFAULT_STATE.radiusMiles,
+    originLat: originLat !== null && originLon !== null ? originLat : null,
+    originLon: originLat !== null && originLon !== null ? originLon : null,
+    radiusMiles: radius ?? DEFAULT_STATE.radiusMiles,
     specialtyLabel: (qs.get("spec") ?? "").trim(),
     specialtyIds: parseIntList(qs.get("specialty_ids")),
     planLabel: (qs.get("plan") ?? "").trim(),
     networkIds: parseIntList(qs.get("network_ids")),
     providerType,
     acceptingOnly: qs.get("accepting") === "1",
-    selectedLocationId: Number.isSafeInteger(locId) && locId > 0 ? locId : null,
+    selectedLocationId: locId !== null && Number.isSafeInteger(locId) ? locId : null,
   };
 }
 
-export function writeStateToUrl(
-  state: AppFilterState,
-  bounds?: { north: number; south: number; east: number; west: number },
-): void {
+export function writeStateToUrl(state: AppFilterState): void {
   const qs = new URLSearchParams();
   qs.set("lat", state.lat.toFixed(4));
   qs.set("lon", state.lon.toFixed(4));
   qs.set("z", state.zoom.toFixed(2));
-  if (bounds) {
-    qs.set("n", bounds.north.toFixed(4));
-    qs.set("s", bounds.south.toFixed(4));
-    qs.set("e", bounds.east.toFixed(4));
-    qs.set("w", bounds.west.toFixed(4));
-  }
   if (state.zip) qs.set("zip", state.zip);
   if (state.originLat !== null && state.originLon !== null) {
     qs.set("olat", state.originLat.toFixed(4));

@@ -482,18 +482,20 @@ def generate_sample_release(dest_dir: Path, release_date: str = "2026-12-02") ->
         "08-OrganizationAffiliation": org_affiliations,
     }
 
-    files: dict[str, ReleaseFile] = {}
+    files: dict[str, list[ReleaseFile]] = {}
     for key, rows in datasets.items():
         filename = f"{key}.ndjson.zst"
         file_path = dest_dir / filename
         checksum, size_bytes = _write_ndjson_zst(file_path, rows)
-        files[key] = ReleaseFile(
-            name=filename,
-            url=f"sample://{filename}",
-            checksum=checksum,
-            size_bytes=size_bytes,
-            local_path=file_path,
-        )
+        files[key] = [
+            ReleaseFile(
+                name=filename,
+                url=f"sample://{filename}",
+                checksum=checksum,
+                size_bytes=size_bytes,
+                local_path=file_path,
+            )
+        ]
 
     manifest_hash = compute_manifest_hash(release_date, files)
     return ReleaseManifest(

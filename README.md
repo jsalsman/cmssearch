@@ -98,26 +98,36 @@ gcloud artifacts repositories create cmssearch \
   --location="$GCP_REGION" \
   --project="$GCP_PROJECT_ID"
 
-# 3. Build and push the container image from the repo root
+# 3. Build and push the container image from the repo root using cloudbuild.yaml
 export IMAGE_URI="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/cmssearch/ingest:latest"
 gcloud builds submit \
   --project="$GCP_PROJECT_ID" \
-  --tag="$IMAGE_URI" \
-  --file=ingest/Dockerfile \
+  --config=cloudbuild.yaml \
+  --substitutions="_IMAGE_URI=${IMAGE_URI}" \
   .
 
-# 4. Deploy the Cloud Run Job with ONLY your two existing secrets
+# 4. Ensure the Cloud Run Job service account can read cf-api-token and cf-account-id
+export PROJECT_NUMBER="$(gcloud projects describe "$GCP_PROJECT_ID" --format='value(projectNumber)')"
+export DEFAULT_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+for SECRET in cf-api-token cf-account-id; do
+  gcloud secrets add-iam-policy-binding "$SECRET" \
+    --project="$GCP_PROJECT_ID" \
+    --member="serviceAccount:${DEFAULT_SA}" \
+    --role="roles/secretmanager.secretAccessor"
+done
+
+# 5. Deploy the Cloud Run Job with ONLY your two existing secrets
 gcloud run jobs deploy cmssearch-npd-ingest \
   --project="$GCP_PROJECT_ID" \
   --region="$GCP_REGION" \
   --image="$IMAGE_URI" \
   --cpu=4 \
   --memory=16Gi \
-  --task-timeout=3600s \
+  --task-timeout=14400s \
   --max-retries=1 \
   --set-secrets="CLOUDFLARE_API_TOKEN=cf-api-token:latest,CLOUDFLARE_ACCOUNT_ID=cf-account-id:latest"
 
-# 5. Trigger the initial deployment & ingest run now
+# 6. Trigger the initial deployment & ingest run now
 gcloud run jobs execute cmssearch-npd-ingest \
   --project="$GCP_PROJECT_ID" \
   --region="$GCP_REGION" \
@@ -136,11 +146,11 @@ gcloud run jobs execute cmssearch-npd-ingest \
 
 ### Option B: Deploy via Google Cloud Console UI
 
-1. Build & push the image once using step 3 above (or connect this GitHub repo to Cloud Build targeting `ingest/Dockerfile`).
+1. Build & push the image once using step 3 above (`cloudbuild.yaml`), or connect this GitHub repo to Cloud Build targeting `cloudbuild.yaml`.
 2. Open **Cloud Run -> Jobs -> Create Job**:
    - **Container image URL**: `<region>-docker.pkg.dev/<project-id>/cmssearch/ingest:latest`
    - **Job name**: `cmssearch-npd-ingest`
-   - **Capacity**: `16 GiB` memory, `4` vCPU, **Task timeout**: `3600` seconds, **Max retries**: `1`
+   - **Capacity**: `16 GiB` memory, `4` vCPU, **Task timeout**: `14400` seconds, **Max retries**: `1`
    - **Variables & Secrets -> Reference a secret** (only these two entries):
      - `CLOUDFLARE_API_TOKEN` -> Secret `cf-api-token`, Version `latest`
      - `CLOUDFLARE_ACCOUNT_ID` -> Secret `cf-account-id`, Version `latest`
@@ -255,7 +265,7 @@ Expected query plan stages (zero full table scans, zero temp B-trees):
 
 ## 4. Optional Manual Deployment via Wrangler CLI
 
-If you want to push a frontend or API-only update from your workstation without running the Cloud Run ingest job:
+If you want to push a frontend or API-only update from your workstation without running the Cloud Run ingest job, first ensure `database_id` in `wrangler.toml` is set to your real `cmssearch` D1 UUID (run `npx wrangler d1 list` to look it up; the committed `00000000-...` placeholder is for local Wrangler D1 only):
 
 ```bash
 npx wrangler login
