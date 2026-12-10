@@ -381,13 +381,17 @@ def ensure_remote_d1_schema(client: "CloudflareD1Client", migration_path: Path |
         logger.info("Applied %d initial schema statements to remote Cloudflare D1.", len(stmts))
         return
 
-    # Upgrade path for pre-existing databases lacking pages_deployed_hash
+    # Upgrade path for pre-existing databases lacking pages_deployed_hash / sync_in_progress
     cols_res = client.execute_sql("PRAGMA table_info(release_meta);")
     col_rows = (cols_res.get("result") or [{}])[0].get("results") or []
     col_names = {str(r.get("name", "")) for r in col_rows}
     if "pages_deployed_hash" not in col_names:
         client.execute_sql(
             "ALTER TABLE release_meta ADD COLUMN pages_deployed_hash TEXT NOT NULL DEFAULT '';"
+        )
+    if "sync_in_progress" not in col_names:
+        client.execute_sql(
+            "ALTER TABLE release_meta ADD COLUMN sync_in_progress INTEGER NOT NULL DEFAULT 0;"
         )
 
 
@@ -397,13 +401,18 @@ def _ensure_local_release_meta_column(sql_con: sqlite3.Connection) -> None:
         sql_con.execute(
             "ALTER TABLE release_meta ADD COLUMN pages_deployed_hash TEXT NOT NULL DEFAULT '';"
         )
+    if col_names and "sync_in_progress" not in col_names:
+        sql_con.execute(
+            "ALTER TABLE release_meta ADD COLUMN sync_in_progress INTEGER NOT NULL DEFAULT 0;"
+        )
 
 
-def fetch_remote_d1_release_meta(client: "CloudflareD1Client") -> dict[str, str] | None:
-    """Read active release_date, manifest_hash, and pages_deployed_hash from remote D1."""
+def fetch_remote_d1_release_meta(client: "CloudflareD1Client") -> dict[str, Any] | None:
+    """Read active release_date, manifest_hash, pages_deployed_hash, and sync_in_progress from remote D1."""
     try:
         res = client.execute_sql(
-            "SELECT release_date, manifest_hash, pages_deployed_hash FROM release_meta WHERE id = 1;"
+            "SELECT release_date, manifest_hash, pages_deployed_hash, sync_in_progress "
+            "FROM release_meta WHERE id = 1;"
         )
         rows = (res.get("result") or [{}])[0].get("results") or []
         if rows:
@@ -412,14 +421,15 @@ def fetch_remote_d1_release_meta(client: "CloudflareD1Client") -> dict[str, str]
                 "release_date": str(row.get("release_date") or ""),
                 "manifest_hash": str(row.get("manifest_hash") or ""),
                 "pages_deployed_hash": str(row.get("pages_deployed_hash") or ""),
+                "sync_in_progress": bool(int(row.get("sync_in_progress") or 0)),
             }
     except Exception:
         return None
     return None
 
 
-def fetch_local_d1_release_meta(explicit_path: Path | None = None) -> dict[str, str] | None:
-    """Read active release_date, manifest_hash, and pages_deployed_hash from local Wrangler D1 SQLite."""
+def fetch_local_d1_release_meta(explicit_path: Path | None = None) -> dict[str, Any] | None:
+    """Read active release_date, manifest_hash, pages_deployed_hash, and sync_in_progress from local D1."""
     try:
         sqlite_path = find_local_wrangler_d1_sqlite(explicit_path)
     except FileNotFoundError:
@@ -428,13 +438,15 @@ def fetch_local_d1_release_meta(explicit_path: Path | None = None) -> dict[str, 
     try:
         _ensure_local_release_meta_column(sql_con)
         row = sql_con.execute(
-            "SELECT release_date, manifest_hash, pages_deployed_hash FROM release_meta WHERE id = 1;"
+            "SELECT release_date, manifest_hash, pages_deployed_hash, sync_in_progress "
+            "FROM release_meta WHERE id = 1;"
         ).fetchone()
         if row:
             return {
                 "release_date": str(row[0] or ""),
                 "manifest_hash": str(row[1] or ""),
                 "pages_deployed_hash": str(row[2] or ""),
+                "sync_in_progress": bool(int(row[3] or 0)),
             }
     except sqlite3.Error:
         return None
@@ -647,15 +659,15 @@ def apply_diff_to_d1(
         # 5. FTS5 index sync (delete-before-insert)
         statements.extend(_build_fts_statements(fts_diff, batch_size))
 
-        # 6. Update release_meta LAST (pages_deployed_hash remains '' until Pages deploy succeeds)
+        # 6. Update release_meta LAST (clears sync_in_progress=0; pages_deployed_hash stays '' until Pages succeeds)
         updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         statements.append(
-            "INSERT INTO release_meta (id, release_date, manifest_hash, updated_at, pages_deployed_hash) "
+            "INSERT INTO release_meta (id, release_date, manifest_hash, updated_at, pages_deployed_hash, sync_in_progress) "
             f"VALUES (1, {_sql_literal(manifest.release_date)}, {_sql_literal(manifest.manifest_hash)}, "
-            f"{_sql_literal(updated_at)}, '') "
+            f"{_sql_literal(updated_at)}, '', 0) "
             "ON CONFLICT (id) DO UPDATE SET "
             "release_date=excluded.release_date, manifest_hash=excluded.manifest_hash, "
-            "updated_at=excluded.updated_at, pages_deployed_hash='';"
+            "updated_at=excluded.updated_at, pages_deployed_hash='', sync_in_progress=0;"
         )
 
         summary: dict[str, Any] = {
@@ -683,9 +695,16 @@ def apply_diff_to_d1(
                 len(statements),
                 config.cloudflare_d1_database_id,
             )
+            # Invalidate snapshot trust in D1 BEFORE applying any remote mutation batches so
+            # an interrupted multi-request sync forces full reconciliation on the next run.
+            remote_client.execute_sql(
+                "INSERT INTO release_meta (id, release_date, manifest_hash, updated_at, pages_deployed_hash, sync_in_progress) "
+                "VALUES (1, '', '', '', '', 1) "
+                "ON CONFLICT (id) DO UPDATE SET sync_in_progress = 1;"
+            )
             chunk_buf: list[str] = []
             chunk_bytes = 0
-            api_calls = 0
+            api_calls = 1
             for stmt in statements:
                 stmt_len = len(stmt.encode("utf-8"))
                 if chunk_buf and (chunk_bytes + stmt_len > 60_000 or len(chunk_buf) >= 20):

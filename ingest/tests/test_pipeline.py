@@ -446,3 +446,75 @@ def test_stale_snapshot_mismatch_falls_back_to_reconciliation(tmp_path: Path, mo
         con.close()
 
 
+def test_specialties_seed_sql_preserves_location_specialties_with_fk_on(tmp_path: Path, monkeypatch) -> None:
+    """Re-applying generated specialties_seed.sql with foreign keys enabled must not cascade-delete location_specialties."""
+    state_dir = tmp_path / "state"
+    work_dir = tmp_path / "work"
+    db_path = tmp_path / "seed_fk.sqlite"
+    _init_sqlite_from_migration(db_path)
+
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(work_dir))
+
+    args = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path)])
+    assert run_pipeline(args) == 0
+
+    seed_sql = (REPO_ROOT / "ingest" / "data" / "specialties_seed.sql").read_text(encoding="utf-8")
+    assert "INSERT OR REPLACE" not in seed_sql
+    assert "ON CONFLICT (id) DO UPDATE" in seed_sql
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        before = con.execute("SELECT COUNT(*) FROM location_specialties").fetchone()[0]
+        assert before == 43
+        con.execute("PRAGMA foreign_keys = ON;")
+        con.executescript(seed_sql)
+        after = con.execute("SELECT COUNT(*) FROM location_specialties").fetchone()[0]
+        assert after == before
+    finally:
+        con.close()
+
+
+def test_interrupted_sync_marker_forces_full_reconciliation(tmp_path: Path, monkeypatch) -> None:
+    """If sync_in_progress=1 was left by an interrupted A->B sync while manifest_hash still shows A, C reconciles against D1."""
+    state_dir = tmp_path / "state"
+    work_dir = tmp_path / "work"
+    db_path = tmp_path / "interrupted_sync.sqlite"
+    _init_sqlite_from_migration(db_path)
+
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(work_dir))
+
+    args_a = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-01"])
+    assert run_pipeline(args_a) == 0
+
+    # Simulate partial B write committed BEFORE crash (manifest_hash still equals A, but sync_in_progress=1)
+    con = sqlite3.connect(str(db_path))
+    try:
+        with con:
+            con.execute("INSERT INTO organizations (id, name, type) VALUES ('org-partial-b', 'Partial B Org', 'prov');")
+            con.execute(
+                "INSERT INTO locations (id, fhir_id, name, address, city, state, zip, phone, lat, lon, org_id) "
+                "VALUES (888888888, 'loc-partial-b', 'Partial B Clinic', '2 Main St', 'Boston', 'MA', '02114', '', 42.36, -71.06, 'org-partial-b');"
+            )
+            con.execute("INSERT INTO locations_rtree (id, min_lat, max_lat, min_lon, max_lon) VALUES (888888888, 42.36, 42.36, -71.06, -71.06);")
+            con.execute("UPDATE release_meta SET sync_in_progress = 1 WHERE id = 1;")
+    finally:
+        con.close()
+
+    # Release C arrives (or even retrying A!): sync_in_progress=1 must invalidate snapshot A and purge Partial B
+    args_c = parse_args(["--sample", "--skip-pages-deploy", "--local-d1-sqlite", str(db_path), "--release-date", "2026-12-09"])
+    assert run_pipeline(args_c) == 0
+
+    con = sqlite3.connect(str(db_path))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM locations WHERE id = 888888888").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM locations_rtree WHERE id = 888888888").fetchone()[0] == 0
+        assert con.execute("SELECT COUNT(*) FROM organizations WHERE id = 'org-partial-b'").fetchone()[0] == 0
+        row = con.execute("SELECT release_date, sync_in_progress FROM release_meta WHERE id = 1").fetchone()
+        assert row == ("2026-12-09", 0)
+    finally:
+        con.close()
+
+
+

@@ -140,8 +140,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
     )
 
     # 3. Distinguish D1 sync completion vs full pipeline (D1 + Pages deploy + snapshot persistence)
+    d1_sync_interrupted = bool(d1_meta and d1_meta.get("sync_in_progress"))
     d1_already_synced = bool(
         d1_meta
+        and not d1_sync_interrupted
         and d1_meta.get("release_date") == manifest.release_date
         and d1_meta.get("manifest_hash") == manifest.manifest_hash
     )
@@ -158,9 +160,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         )
         return 0
 
-    # 4. Download prior Parquet snapshot ONLY if its manifest hash matches what is currently in D1
-    #    (prevents stale-snapshot diffs when an earlier release synced D1 but failed Pages deploy,
-    #    or when D1 and GCS drifted — falling back cleanly to full D1 PK reconciliation instead).
+    # 4. Download prior Parquet snapshot ONLY if D1 had a clean prior sync (sync_in_progress == 0)
+    #    AND the snapshot manifest hash matches D1's release_meta.manifest_hash.
     prev_snapshot_dir = config.work_dir / "prev_snapshot"
     if prev_snapshot_dir.exists():
         shutil.rmtree(prev_snapshot_dir)
@@ -170,7 +171,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
     d1_hash = str(d1_meta.get("manifest_hash") or "") if d1_meta else ""
 
     has_prev_snapshot = False
-    if d1_hash and snapshot_hash == d1_hash:
+    if d1_sync_interrupted:
+        logger.warning(
+            "Previous D1 sync was interrupted (sync_in_progress=1); "
+            "invalidating prior snapshot trust and forcing full D1 reconciliation."
+        )
+    elif d1_hash and snapshot_hash == d1_hash:
         prev_files = store.download_directory("snapshots/latest", prev_snapshot_dir)
         has_prev_snapshot = len(prev_files) > 0
         logger.info("Prior snapshot files loaded (verified match with D1 %s): %d", d1_hash[:12], len(prev_files))

@@ -117,8 +117,9 @@ def build_thesaurus(
         safe_name = entry["name"].replace("'", "''")
         safe_code = entry["code"].replace("'", "''")
         sql_lines.append(
-            f"INSERT OR REPLACE INTO specialties (id, nucc_code, display_name) "
-            f"VALUES ({entry['id']}, '{safe_code}', '{safe_name}');"
+            f"INSERT INTO specialties (id, nucc_code, display_name) "
+            f"VALUES ({entry['id']}, '{safe_code}', '{safe_name}') "
+            f"ON CONFLICT (id) DO UPDATE SET nucc_code=excluded.nucc_code, display_name=excluded.display_name;"
         )
     sql_out.parent.mkdir(parents=True, exist_ok=True)
     sql_out.write_text("\n".join(sql_lines) + "\n", encoding="utf-8")

@@ -99,7 +99,8 @@ CREATE TABLE IF NOT EXISTS release_meta (
   release_date TEXT NOT NULL,
   manifest_hash TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  pages_deployed_hash TEXT NOT NULL DEFAULT ''
+  pages_deployed_hash TEXT NOT NULL DEFAULT '',
+  sync_in_progress INTEGER NOT NULL DEFAULT 0
 );
 
 -- 2D Spatial R*Tree index for fast bounding-box queries
