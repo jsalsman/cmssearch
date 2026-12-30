@@ -39,7 +39,7 @@ High-signal architecture invariants, verified pitfalls, and fast verification co
 - **Never deploy it with Functions**: `functions/_middleware.ts` matches every path, so each static request would count against the free 100,000 requests/day. `deploy_static_pages()` runs wrangler from an empty directory to keep `functions/` and `wrangler.toml` out.
 - **Pages answers missing files with `index.html` and status 200**: check the content type, not just the status. The reader treats HTML, a different `v`, or a tile hash (`h`) mismatch as "redeployed underneath us" and reloads the index once.
 - **Pages Free limits**: 20,000 files per site, 25 MiB per file. The builder raises the tile cap to stay under the first and fails the run rather than exceed either.
-- **CMS specialties live on the clinician**: about 99% of Practitioners list NUCC codes in `qualification`, but only about 40% of located PractitionerRoles list any. Skip entries with an `issuer` (state licenses) unless nothing else is listed.
+- **CMS specialties live on the clinician**: about 99% of Practitioners list NUCC codes in `qualification`, but only about 40% of located PractitionerRoles list any. Recognize NUCC codes by shape, because the bulk files and the FHIR API use different `system` URLs for them. Skip entries with an `issuer` (state licenses) unless nothing else is listed.
 - **CMS FHIR API**: `near` and unknown parameters are silently ignored, `name=a b` is not an AND (repeat `name=`), accents do not match, former names do match, and pages hold at most 100. Many Location names are only a street address or metro area (see `displayName()`).
 
 ### Ingest, Manifest & Geocoding

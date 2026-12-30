@@ -6,7 +6,8 @@ import type { PractitionerSummary } from "../types";
 import { tokenize } from "./store";
 
 const BASE = "https://directory.cms.gov/fhir/";
-const NUCC = "provider-taxonomy";
+/** NUCC taxonomy codes, recognized by shape because CMS is not consistent about their system URL. */
+const NUCC = /^[0-9A-Z]{9}X$/;
 const ROSTER_PAGE = 50;
 const MAX_CLINICIANS = 30;
 
@@ -99,7 +100,7 @@ function refId(ref: Ref | undefined): string {
 function specialties(p: Resource): Coding[] {
   const quals = p.qualification ?? [];
   const codings = (list: typeof quals) =>
-    list.flatMap((q) => (q.code?.coding ?? []).filter((c) => c.system?.includes(NUCC)));
+    list.flatMap((q) => (q.code?.coding ?? []).filter((c) => NUCC.test(c.code ?? "")));
   const own = codings(quals.filter((q) => !q.issuer));
   return own.length > 0 ? own : codings(quals);
 }

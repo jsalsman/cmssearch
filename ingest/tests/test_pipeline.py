@@ -1202,7 +1202,8 @@ def test_static_mode_uses_practitioner_qualification_specialties() -> None:
     from ingest.static_site import tokenize
     from ingest.transform import _qualification_nucc_codes
 
-    nucc = "http://nucc.org/provider-taxonomy"
+    # The bulk files' system URL; the FHIR API uses http://nucc.org/provider-taxonomy for the same codes
+    nucc = "http://hl7.org/fhir/us/ndh/ValueSet/HealthcareIndividualTaxonomyVS"
 
     def qual(code: str, system: str = nucc, licensed: bool = False) -> dict:
         q: dict = {"code": {"coding": [{"system": system, "code": code}]}}
@@ -1213,6 +1214,9 @@ def test_static_mode_uses_practitioner_qualification_specialties() -> None:
         {"qualification": [qual("207R00000X"), qual("225100000X", licensed=True), qual("MD", system="v2-0360")]}
     ) == ["207R00000X"]
     assert _qualification_nucc_codes({"qualification": [qual("225100000X", licensed=True)]}) == ["225100000X"]
+    assert _qualification_nucc_codes({"qualification": [qual("208D00000X", "http://nucc.org/provider-taxonomy")]}) == [
+        "208D00000X"
+    ]
     assert _qualification_nucc_codes({}) == []
     assert tokenize("Clínica São José, St. #5") == {"clinica", "sao", "jose", "st"}
 

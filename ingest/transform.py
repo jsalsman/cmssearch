@@ -12,6 +12,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 NEW_PATIENTS_EXT = "http://hl7.org/fhir/us/ndh/StructureDefinition/base-ext-newpatients"
 NETWORK_REF_EXT = "http://hl7.org/fhir/us/ndh/StructureDefinition/base-ext-network-reference"
+NUCC_CODE_RE = re.compile(r"[0-9A-Z]{9}X")
 NPI_SYSTEM = "http://hl7.org/fhir/sid/us-npi"
 
 SNAPSHOT_TABLES = [
@@ -554,12 +556,9 @@ def _qualification_nucc_codes(rec: dict[str, Any]) -> list[str]:
     for qual in rec.get("qualification") or []:
         if not isinstance(qual, dict) or not isinstance(qual.get("code"), dict):
             continue
-        codings = [
-            c
-            for c in qual["code"].get("coding") or []
-            if isinstance(c, dict) and "provider-taxonomy" in str(c.get("system") or "").lower()
-        ]
-        (licensed if qual.get("issuer") else own).extend(_extract_nucc_codes([{"coding": codings}]))
+        # Go by the code's shape: the bulk files and the FHIR API give the same codes different system URLs.
+        codes = [c for c in _extract_nucc_codes([qual["code"]]) if NUCC_CODE_RE.fullmatch(c)]
+        (licensed if qual.get("issuer") else own).extend(codes)
     return list(dict.fromkeys(own or licensed))
 
 
