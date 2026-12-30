@@ -1198,6 +1198,27 @@ def test_static_site_files_match_snapshot(tmp_path: Path, monkeypatch) -> None:
         assert _undelta(postings) == expected
 
 
+def test_static_site_names_zips_from_listings(tmp_path: Path) -> None:
+    import duckdb
+
+    from ingest.static_site import fill_zip_places
+
+    duckdb.connect().execute(
+        f"""
+        COPY (SELECT * FROM (VALUES ('90012', 'LOS ANGELES', 'CA'), ('90012', 'Los Angeles', 'CA'),
+                                    ('90012', 'Pasadena', 'CA'), ('02114', 'Elsewhere', 'NY')) t(zip, city, state))
+        TO '{(tmp_path / "locations.parquet").as_posix()}' (FORMAT PARQUET)
+        """
+    )
+    zcta = tmp_path / "zcta.json"
+    zcta.write_text(json.dumps({"90012": [34.06, -118.24, "", ""], "02114": [42.36, -71.07, "Boston", "MA"]}))
+    assert fill_zip_places(zcta, tmp_path) == 1
+    assert json.loads(zcta.read_text()) == {
+        "90012": [34.06, -118.24, "Los Angeles", "CA"],
+        "02114": [42.36, -71.07, "Boston", "MA"],
+    }
+
+
 def test_static_mode_uses_practitioner_qualification_specialties() -> None:
     from ingest.static_site import tokenize
     from ingest.transform import _qualification_nucc_codes

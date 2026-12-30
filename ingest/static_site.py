@@ -26,6 +26,7 @@ import json
 import logging
 import re
 import shutil
+import string
 import unicodedata
 from array import array
 from collections.abc import Iterator
@@ -377,6 +378,38 @@ def build_static_data(
     return summary
 
 
+def fill_zip_places(zcta_json: Path, snapshot_dir: Path) -> int:
+    """Name each ZIP after its listings' most common city and state; the Census centroid file has neither.
+
+    City search in the SPA and the state used for clinician search both depend on these names.
+    """
+    if not zcta_json.exists():
+        return 0
+    zcta: dict[str, list[Any]] = json.loads(zcta_json.read_text(encoding="utf-8"))
+    con = duckdb.connect(":memory:")
+    try:
+        rows = con.execute(
+            f"""
+            SELECT zip, city, state FROM (
+                SELECT zip, UPPER(TRIM(city)) AS city, state, COUNT(*) AS n
+                FROM read_parquet('{(snapshot_dir / "locations.parquet").as_posix()}')
+                WHERE zip <> '' AND TRIM(city) <> '' AND state <> '' GROUP BY 1, 2, 3
+            )
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY zip ORDER BY n DESC, city, state) = 1
+            """
+        ).fetchall()
+    finally:
+        con.close()
+    filled = 0
+    for zip5, city, state in rows:
+        entry = zcta.get(zip5)
+        if entry and not (len(entry) >= 4 and entry[2] and entry[3]):
+            zcta[zip5] = [entry[0], entry[1], string.capwords(city), state]
+            filled += 1
+    zcta_json.write_bytes(_dumps(zcta))
+    return filled
+
+
 def build_static_dist(web_dist_dir: Path, plans_json: Path, out_dir: Path, **build_kwargs: Any) -> dict[str, Any]:
     """Assemble the complete deployable site: the built SPA, plans.json, static data and cache headers."""
     if not (web_dist_dir / "index.html").exists():
@@ -390,5 +423,6 @@ def build_static_dist(web_dist_dir: Path, plans_json: Path, out_dir: Path, **bui
     if plans_json.exists():
         shutil.copy2(plans_json, data_dir / "plans.json")
     summary = build_static_data(data_dir=data_dir, **build_kwargs)
+    summary["zip_places_filled"] = fill_zip_places(data_dir / "zcta.json", build_kwargs["snapshot_dir"])
     (out_dir / "_headers").write_text(HEADERS_FILE, encoding="utf-8")
     return summary

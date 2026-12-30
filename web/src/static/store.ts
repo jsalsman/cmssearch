@@ -362,8 +362,13 @@ export class StaticStore {
           if (takesNetwork && !takesNetwork[t](row)) continue;
           const miles = haversineMiles(center.lat, center.lon, l.lat, l.lon);
           if (miles > radius) continue;
+          // Name the specialty that was searched for, not just the location's first one
+          const matched = l.specialty_ids.find((id) => wantedSpecs.has(id));
+          const shown = matched
+            ? { ...l, primary_specialty: this.specialtyNames.get(matched) ?? l.primary_specialty }
+            : l;
           // With no ZIP the list is still ordered from the middle of the map, but no distance is shown
-          out.push(origin ? { ...l, distance_miles: miles } : l);
+          out.push(origin ? { ...shown, distance_miles: miles } : shown);
         }
       }
       const dist = (pin: LocationPin) =>

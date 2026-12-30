@@ -217,7 +217,7 @@ gcloud run jobs update cmssearch-npd-ingest \
 
 ### Optional: Nationwide Static Site (No Database, No Hosting Cost)
 
-With `SITE_MODE=static` the job publishes the whole directory as static JSON files on Cloudflare Pages instead of loading D1. Pages does not charge for or limit static requests on the free plan, and this mode deploys no Pages Functions. About 2.7M locations come to roughly 10,000 files (the free plan allows 20,000 per site), and a city view downloads under 1 MB.
+With `SITE_MODE=static` the job publishes the whole directory as static JSON files on Cloudflare Pages instead of loading D1. Pages does not charge for or limit static requests on the free plan, and this mode deploys no Pages Functions. About 2.7M locations come to roughly 13,000 files (the free plan allows 20,000 per site), and a city view downloads under 1 MB.
 
 - Names, organizations, addresses, phones, specialties, networks and plans are in the files, so the map, the filters and facility search need no server. Zoomed-out views show approximate totals per area.
 - Clinician rosters and clinician-name search come live from the public CMS FHIR API (`https://directory.cms.gov/fhir`), called from the visitor's browser. If it is down, only those parts are missing. What a visitor types in the name box is therefore sent to CMS.
