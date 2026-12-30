@@ -16,6 +16,8 @@ export const DEFAULT_STATE: AppFilterState = {
   providerType: "all",
   acceptingOnly: false,
   selectedLocationId: null,
+  selectedLat: null,
+  selectedLon: null,
 };
 
 function parseIntList(raw: string | null): number[] {
@@ -56,6 +58,9 @@ export function readStateFromUrl(): AppFilterState {
   const radius = parseBoundedNumber(qs, "radius", 0, 100);
   const locId = parseBoundedNumber(qs, "loc", 1, Number.MAX_SAFE_INTEGER);
 
+  const selectedLat = parseBoundedNumber(qs, "slat", -90, 90);
+  const selectedLon = parseBoundedNumber(qs, "slon", -180, 180);
+
   const rawType = (qs.get("type") ?? "all").toLowerCase();
   const providerType =
     rawType === "organization" || rawType === "individual" ? rawType : "all";
@@ -75,6 +80,8 @@ export function readStateFromUrl(): AppFilterState {
     providerType,
     acceptingOnly: qs.get("accepting") === "1",
     selectedLocationId: locId !== null && Number.isSafeInteger(locId) ? locId : null,
+    selectedLat: selectedLat !== null && selectedLon !== null ? selectedLat : null,
+    selectedLon: selectedLat !== null && selectedLon !== null ? selectedLon : null,
   };
 }
 
@@ -105,6 +112,10 @@ export function writeStateToUrl(state: AppFilterState): void {
   }
   if (state.selectedLocationId !== null) {
     qs.set("loc", String(state.selectedLocationId));
+    if (state.selectedLat !== null && state.selectedLon !== null) {
+      qs.set("slat", state.selectedLat.toFixed(5));
+      qs.set("slon", state.selectedLon.toFixed(5));
+    }
   }
 
   const nextUrl = `${window.location.pathname}?${qs.toString()}`;

@@ -74,7 +74,7 @@ PHASE_LABEL = {
     "geocode": "geocoding",
     "export": "export snapshot",
     "d1": "D1 sync",
-    "finish": "GCS upload + Pages deploy",
+    "finish": "snapshot upload + site build + Pages deploy",
     "done": "done",
 }
 
@@ -129,6 +129,7 @@ class State:
     table_counts: dict[str, int] | None = None
     d1_calls: int = 0
     d1_skipped: bool = False
+    static: bool = False  # SITE_MODE=static: no D1 phase
     failed: bool = False
     manifest_checked: bool = False
 
@@ -137,7 +138,9 @@ class State:
         self.started.setdefault(phase, ts)
 
     def feed(self, line: str, ts: datetime) -> None:
-        if "Checking CMS NPD manifest" in line or "Running in --sample mode" in line:
+        if "Site mode: static" in line:
+            self.static = self.d1_skipped = True
+        elif "Checking CMS NPD manifest" in line or "Running in --sample mode" in line:
             self.manifest_checked = True
         elif "Manifest release_date=" in line:
             self.enter("ingest", ts)
@@ -158,7 +161,9 @@ class State:
                 self.table_counts = {str(k): int(v) for k, v in ast.literal_eval(m.group(1)).items()}
             except (ValueError, SyntaxError):
                 pass
-            self.enter("d1", ts)
+            self.enter("finish" if self.static else "d1", ts)
+        elif "Rebuilding the static site from stored snapshot" in line:
+            self.enter("finish", ts)
         elif "D1 already holds release" in line:
             self.d1_skipped = True
             self.enter("finish", ts)
@@ -166,7 +171,12 @@ class State:
             self.d1_calls += 1
         elif "D1 sync complete" in line or "Resuming Cloudflare Pages deployment only" in line:
             self.enter("finish", ts)
-        elif "Ingest run succeeded" in line or "already synced and deployed; exiting" in line:
+        elif (
+            "Ingest run succeeded" in line
+            or "Static site run succeeded" in line
+            or "already synced and deployed; exiting" in line
+            or "is already deployed; exiting" in line
+        ):
             self.enter("done", ts)
         elif "Traceback (most recent call last)" in line or "Container called exit(1)" in line:
             self.failed = True
@@ -325,7 +335,7 @@ def main() -> int:
             if done:
                 verdict = "SUCCEEDED" if succeeded else f"FAILED (failedCount={failed_n})"
                 print(f"Execution {name} finished: {verdict} after {fmt_dur(elapsed)}")
-                if state.table_counts and state.phase == "done":
+                if state.table_counts and state.phase == "done" and not state.static:
                     print(f"(D1 call estimate was ~{estimate_d1_calls(state.table_counts)}; actual counted {state.d1_calls})")
                 return 0 if succeeded else 1
             time.sleep(args.interval)

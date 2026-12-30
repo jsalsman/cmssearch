@@ -1,7 +1,7 @@
 import "./style.css";
-import { fetchBbox, fetchMeta, fetchNameSearch, setApiReleaseVersion } from "./api";
 import { FacilityDrawer } from "./components/facilityDrawer";
 import { MapView, type MapBounds } from "./components/mapView";
+import { openDirectory } from "./directory";
 import {
   ReferenceDataStore,
   type PlanSuggestion,
@@ -11,10 +11,17 @@ import { DEFAULT_STATE, readStateFromUrl, urlHasViewport, writeStateToUrl } from
 import type { AppFilterState, LocationPin, SearchMatch, ZctaEntry } from "./types";
 
 interface ComboboxController<T> {
-  render: (items: T[], format: (item: T) => { title: string; subtitle?: string }) => void;
+  /** `keepActive` keeps the highlighted option and scroll position when a list is refreshed. */
+  render: (
+    items: T[],
+    format: (item: T) => { title: string; subtitle?: string },
+    keepActive?: boolean,
+  ) => void;
   renderEmpty: (message: string) => void;
   close: () => void;
   isOpen: () => boolean;
+  /** True once the user has highlighted an option or scrolled the list. */
+  isBrowsed: () => boolean;
 }
 
 /**
@@ -69,7 +76,14 @@ function createCombobox<T>(
     input.setAttribute("aria-expanded", "true");
   }
 
-  function render(items: T[], format: (item: T) => { title: string; subtitle?: string }): void {
+  function render(
+    items: T[],
+    format: (item: T) => { title: string; subtitle?: string },
+    keepActive = false,
+  ): void {
+    // Keep the same option highlighted, not the same position: the refreshed list may differ
+    const previousItem = keepActive ? currentItems[activeIndex] : undefined;
+    const scrollTop = keepActive ? dropdown.scrollTop : 0;
     currentItems = items;
     activeIndex = -1;
     input.removeAttribute("aria-activedescendant");
@@ -100,6 +114,9 @@ function createCombobox<T>(
     });
     dropdown.classList.remove("hidden");
     input.setAttribute("aria-expanded", "true");
+    dropdown.scrollTop = scrollTop;
+    const previousIndex = previousItem === undefined ? -1 : items.indexOf(previousItem);
+    if (previousIndex >= 0) setActive(previousIndex);
   }
 
   input.addEventListener("keydown", (e) => {
@@ -141,6 +158,7 @@ function createCombobox<T>(
     renderEmpty,
     close,
     isOpen: () => !dropdown.classList.contains("hidden"),
+    isBrowsed: () => activeIndex >= 0 || dropdown.scrollTop > 0,
   };
 }
 
@@ -196,18 +214,13 @@ async function bootstrap(): Promise<void> {
   let nameDebounce: number | null = null;
   let latestPins: LocationPin[] = [];
 
-  // Load static reference bundles & active CMS release meta fault-tolerantly
-  const [, metaResult] = await Promise.all([
-    refData.loadAll(),
-    fetchMeta().catch(() => null),
-  ]);
-
-  if (metaResult && metaResult.release_date && metaResult.release_date !== "unseeded") {
-    setApiReleaseVersion(metaResult.release_date, metaResult.manifest_hash);
-    metaReleaseEl.textContent = `CMS NPD Release: ${metaResult.release_date}`;
-  } else {
-    metaReleaseEl.textContent = "CMS NPD Release: local preview";
-  }
+  // Load static reference bundles fault-tolerantly, then find out which data source this deployment has
+  await refData.loadAll();
+  const directory = await openDirectory(refData);
+  const showRelease = () => {
+    metaReleaseEl.textContent = `CMS NPD Release: ${directory.releaseDate || "local preview"}`;
+  };
+  showRelease();
 
   // Region-scoped release (e.g. one county): open on its data unless the URL pins a view
   const region = refData.plans.region;
@@ -235,8 +248,10 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  const drawer = new FacilityDrawer(() => {
+  const drawer = new FacilityDrawer(directory, () => {
     state.selectedLocationId = null;
+    state.selectedLat = null;
+    state.selectedLon = null;
     mapView.setSelectedId(null);
     highlightResultCard(null);
     writeStateToUrl(state);
@@ -262,17 +277,20 @@ async function bootstrap(): Promise<void> {
         void refreshBbox();
       },
       onPinSelect: (locationId) => {
-        selectLocation(locationId);
+        const pin = latestPins.find((p) => p.id === locationId);
+        selectLocation(locationId, pin ?? null);
       },
     },
   );
 
-  function selectLocation(locationId: number): void {
+  function selectLocation(locationId: number, at: { lat: number; lon: number } | null): void {
     state.selectedLocationId = locationId;
+    state.selectedLat = at?.lat ?? null;
+    state.selectedLon = at?.lon ?? null;
     mapView.setSelectedId(locationId);
     highlightResultCard(locationId);
     writeStateToUrl(state);
-    void drawer.open(locationId);
+    void drawer.open(locationId, at);
   }
 
   function highlightResultCard(locationId: number | null): void {
@@ -352,7 +370,7 @@ async function bootstrap(): Promise<void> {
     resultsSummaryEl.textContent = "Searching map area...";
 
     try {
-      const resp = await fetchBbox(
+      const resp = await directory.search(
         {
           ...currentBounds,
           specialtyIds: state.specialtyIds,
@@ -368,16 +386,15 @@ async function bootstrap(): Promise<void> {
       if (controller.signal.aborted || bboxAbort !== controller) return;
 
       latestPins = resp.pins;
-      mapView.setPins(resp.pins);
-      renderResultsList(resp.pins);
-
-      if (resp.release_date && resp.release_date !== "unseeded") {
-        setApiReleaseVersion(resp.release_date, resp.manifest_hash);
-        metaReleaseEl.textContent = `CMS NPD Release: ${resp.release_date}`;
-      }
+      mapView.setPins(resp.pins, resp.density);
+      renderResultsList(resp.pins.slice(0, resp.limit));
+      showRelease();
 
       const unit = resp.count === 1 ? "facility" : "facilities";
-      resultsSummaryEl.textContent = `${resp.count} ${unit} in view`;
+      const count = resp.count.toLocaleString("en-US");
+      resultsSummaryEl.textContent = resp.density
+        ? `About ${count} ${unit} in view; nearest listed below`
+        : `${count} ${unit} in view`;
       truncatedBannerEl.classList.toggle("hidden", !resp.truncated);
       truncatedCountEl.textContent = String(resp.limit);
     } catch (err) {
@@ -419,6 +436,11 @@ async function bootstrap(): Promise<void> {
         pin.distance_miles !== undefined
           ? `<span class="distance-badge">${pin.distance_miles.toFixed(1)} mi</span>`
           : "";
+      // CMS often names a location after its street address, so the organization is what identifies it
+      const orgLine =
+        pin.org_name && pin.org_name !== pin.name
+          ? `<div class="result-org">${escapeHtml(pin.org_name)}</div>`
+          : "";
       const pracLabel =
         pin.practitioner_count > 0
           ? `${pin.practitioner_count} clinician${pin.practitioner_count === 1 ? "" : "s"}`
@@ -429,6 +451,7 @@ async function bootstrap(): Promise<void> {
           <span class="result-name">${escapeHtml(pin.name)}</span>
           ${distBadge}
         </div>
+        ${orgLine}
         <div class="result-spec">${escapeHtml(pin.primary_specialty || (pin.provider_type === "individual" ? "Individual Practice" : "Healthcare Facility"))}</div>
         <div class="result-addr">${escapeHtml(addressLine)}</div>
         <div class="result-footer">
@@ -447,7 +470,7 @@ async function bootstrap(): Promise<void> {
         mapView.flyToPoint(pin.lat, pin.lon, Math.max(mapView.getCenter().zoom, 13.5), {
           skipRefresh: alreadyVisible,
         });
-        selectLocation(pin.id);
+        selectLocation(pin.id, pin);
       };
       li.addEventListener("click", activate);
       li.addEventListener("keydown", (e) => {
@@ -565,7 +588,7 @@ async function bootstrap(): Promise<void> {
 
   // --- Provider / Hospital Name FTS5 Search ---
   const nameCombo = createCombobox<SearchMatch>(nameInput, nameDropdown, "name", (m) => {
-    nameInput.value = m.name;
+    nameInput.value = m.clinician?.name ?? m.name;
     // Clear conflicting ZIP/radius origin if the selected facility falls outside the active radius
     if (
       state.originLat !== null &&
@@ -579,8 +602,21 @@ async function bootstrap(): Promise<void> {
       syncControlsFromState();
     }
     mapView.flyToPoint(m.lat, m.lon, 14.5);
-    selectLocation(m.id);
+    selectLocation(m.id, m);
   });
+
+  const formatMatch = (m: SearchMatch): { title: string; subtitle: string } => {
+    const where = [m.address, m.city, m.state].filter(Boolean).join(", ");
+    const parts = m.clinician
+      ? [m.clinician.specialty, where]
+      : [
+          m.primary_specialty,
+          m.org_name && m.org_name !== m.name ? m.org_name : "",
+          where,
+          m.matched_practitioners.length > 0 ? `Clinicians: ${m.matched_practitioners.join(", ")}` : "",
+        ];
+    return { title: m.clinician?.name ?? m.name, subtitle: parts.filter(Boolean).join(" · ") };
+  };
 
   nameInput.addEventListener("input", () => {
     const q = nameInput.value.trim();
@@ -598,22 +634,40 @@ async function bootstrap(): Promise<void> {
       const controller = new AbortController();
       nameAbort = controller;
       try {
-        const res = await fetchNameSearch(q, controller.signal);
-        if (controller.signal.aborted || nameAbort !== controller) return;
-        if (res.results.length === 0) {
-          nameCombo.renderEmpty("No matching doctors or hospitals found.");
+        const { lat, lon } = mapView.getCenter();
+        const stale = () => controller.signal.aborted || nameAbort !== controller;
+        const places = await directory.searchNames(q, { lat, lon }, controller.signal);
+        if (stale()) return;
+        if (places.length > 0) nameCombo.render(places, formatMatch);
+        if (!directory.searchClinicians) {
+          if (places.length === 0) nameCombo.renderEmpty("No matching doctors or hospitals found.");
           return;
         }
-        nameCombo.render(res.results, (m) => {
-          const subParts = [
-            m.primary_specialty,
-            [m.city, m.state].filter(Boolean).join(", "),
-            m.matched_practitioners.length > 0
-              ? `Clinicians: ${m.matched_practitioners.join(", ")}`
-              : "",
-          ].filter(Boolean);
-          return { title: m.name, subtitle: subParts.join(" · ") };
-        });
+
+        // Facilities show at once; clinicians come from the live CMS API and are added below them
+        if (places.length === 0) nameCombo.renderEmpty("Searching clinicians in the CMS directory...");
+        await new Promise((resolve) => window.setTimeout(resolve, 250));
+        if (stale()) return;
+        let clinicians: SearchMatch[] = [];
+        let failed = false;
+        try {
+          clinicians = await directory.searchClinicians(q, { lat, lon }, controller.signal);
+        } catch {
+          failed = true;
+        }
+        // A closed list means the user picked something or dismissed it; do not open it again
+        if (stale() || document.activeElement !== nameInput || !nameCombo.isOpen()) return;
+        if (clinicians.length > 0) {
+          // Shorten the facilities so clinicians are easy to see, unless the user is already going through them
+          const shown = nameCombo.isBrowsed() ? places : places.slice(0, 7);
+          nameCombo.render([...shown, ...clinicians], formatMatch, true);
+        } else if (places.length === 0) {
+          nameCombo.renderEmpty(
+            failed
+              ? "No matching facilities found, and the CMS clinician search did not respond."
+              : "No matching doctors or hospitals found.",
+          );
+        }
       } catch (err) {
         if ((err as Error).name !== "AbortError" && nameAbort === controller) {
           nameCombo.close();
@@ -692,7 +746,10 @@ async function bootstrap(): Promise<void> {
   syncControlsFromState();
   if (state.selectedLocationId !== null) {
     mapView.setSelectedId(state.selectedLocationId);
-    void drawer.open(state.selectedLocationId);
+    void drawer.open(state.selectedLocationId, {
+      lat: state.selectedLat ?? state.lat,
+      lon: state.selectedLon ?? state.lon,
+    });
   }
 
   (window as unknown as Record<string, unknown>).__cmssearch = {

@@ -30,6 +30,7 @@ cmssearch/
 │   ├── transform.py              # Streaming zstd NDJSON -> DuckDB normalization & plans.json export
 │   ├── diff_and_sync.py          # D1 auto-discovery/schema bootstrap, Parquet diffing, rate-limited D1 API sync
 │   ├── pages_deploy.py           # Auto-creates/binds 'cmssearch' Pages project & deploys SPA + Pages Functions
+│   ├── static_site.py            # SITE_MODE=static: quadtree tiles, filter and name-search files (no database)
 │   ├── main.py                   # CLI entrypoint
 │   └── tests/test_pipeline.py    # End-to-end pytest suite
 ├── functions/
@@ -45,6 +46,8 @@ cmssearch/
 │   │   ├── favicon.svg           # Vector healthcare map-pin favicon (+ PNG / Apple touch icons)
 │   │   └── data/                 # Static zcta.json, specialties.json, plans.json
 │   └── src/                      # Vite + TypeScript + MapLibre GL JS SPA
+│       ├── directory.ts          # Picks the data source: D1 API, or static files + live CMS API
+│       └── static/               # Static file reader (store.ts) and CMS FHIR API client (cmsApi.ts)
 ├── wrangler.toml                 # Cloudflare Pages (`cmssearch`) + D1 (`cmssearch`) configuration
 ├── AGENTS.md                     # Concise architectural notes & pitfalls for humans and LLMs
 └── package.json                  # Monorepo scripts
@@ -209,6 +212,35 @@ gcloud run jobs update cmssearch-npd-ingest \
   --region="$GCP_REGION" \
   --update-env-vars='^;^INGEST_ZIP5_FILTER=94301,94303,94304,94306,94040,94041,94043;INGEST_INITIAL_LOAD_PIECES=3;D1_ROWS_WRITTEN_BUDGET=85000'
 ```
+
+---
+
+### Optional: Nationwide Static Site (No Database, No Hosting Cost)
+
+With `SITE_MODE=static` the job publishes the whole directory as static JSON files on Cloudflare Pages instead of loading D1. Pages does not charge for or limit static requests on the free plan, and this mode deploys no Pages Functions. About 2.7M locations come to roughly 13,000 files (the free plan allows 20,000 per site), and a city view downloads under 1 MB.
+
+- Names, organizations, addresses, phones, specialties, networks and plans are in the files, so the map, the filters and facility search need no server. Zoomed-out views show approximate totals per area.
+- Clinician rosters and clinician-name search come live from the public CMS FHIR API (`https://directory.cms.gov/fhir`), called from the visitor's browser. If it is down, only those parts are missing. What a visitor types in the name box is therefore sent to CMS.
+- Specialties are also read from each clinician's own record (`Practitioner.qualification`), because most CMS roles do not list any. D1 mode still uses only the role.
+- The first run geocodes about 376,000 addresses through the free Census service, which takes about two hours. Results are cached in GCS, so later runs only look up new addresses.
+- To update the site, each new CMS release is rebuilt in full; there is no diff.
+
+Try it on a preview URL first. This overrides the settings for one execution and leaves the job and the live site alone:
+
+```bash
+gcloud run jobs execute cmssearch-npd-ingest --project="$GCP_PROJECT_ID" --region="$GCP_REGION" \
+  --update-env-vars="SITE_MODE=static,INGEST_ZIP5_FILTER=,CLOUDFLARE_PAGES_BRANCH=national"
+```
+
+The preview is at `https://national.cmssearch.pages.dev`. To make it the live site, switch the job over and run it again; while CMS is still on the same release, it redeploys the stored snapshot without downloading:
+
+```bash
+gcloud run jobs update cmssearch-npd-ingest --project="$GCP_PROJECT_ID" --region="$GCP_REGION" \
+  --remove-env-vars=INGEST_ZIP5_FILTER,INGEST_INITIAL_LOAD_PIECES,D1_ROWS_WRITTEN_BUDGET \
+  --update-env-vars=SITE_MODE=static
+```
+
+To go back, set `SITE_MODE=d1` and restore the region variables. D1 itself is never touched in static mode. Run it locally with `python3 -m ingest.main --sample --site-mode static --skip-pages-deploy` after `npm run build:web`; the site is written to `static_dist` in the work directory.
 
 ---
 

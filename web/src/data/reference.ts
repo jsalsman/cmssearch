@@ -32,7 +32,12 @@ async function fetchJsonSafe<T>(url: string, fallback: T): Promise<T> {
   }
 }
 
+function isPlansBundle(raw: PlansBundle | null): boolean {
+  return Array.isArray(raw?.plans) && Array.isArray(raw?.networks);
+}
+
 export class ReferenceDataStore {
+  private plansReload: Promise<void> | null = null;
   public zctaByZip = new Map<string, ZctaEntry>();
   public zctaList: ZctaEntry[] = [];
   public specialties: SpecialtyBundle = { version: 1, specialties: [], concepts: [] };
@@ -77,10 +82,28 @@ export class ReferenceDataStore {
       specRaw && Array.isArray(specRaw.specialties) && Array.isArray(specRaw.concepts)
         ? specRaw
         : { version: 1, specialties: [], concepts: [] };
-    this.plans =
-      plansRaw && Array.isArray(plansRaw.plans) && Array.isArray(plansRaw.networks)
-        ? plansRaw
-        : { version: 1, release_date: "", plans: [], networks: [] };
+    this.plans = isPlansBundle(plansRaw)
+      ? plansRaw
+      : { version: 1, release_date: "", plans: [], networks: [] };
+  }
+
+  /** Static site only: replace the plans if they are not from release `version`; keeps the old ones on failure. */
+  alignPlans(version: string): Promise<void> {
+    if (this.plans.v === version) return Promise.resolve();
+    this.plansReload ??= this.reloadPlans(version).finally(() => {
+      this.plansReload = null;
+    });
+    return this.plansReload;
+  }
+
+  private async reloadPlans(version: string): Promise<void> {
+    try {
+      const resp = await fetch(`/data/plans.json?v=${version}`, { cache: "reload" });
+      const raw = resp.ok ? ((await resp.json()) as PlansBundle) : null;
+      if (raw && isPlansBundle(raw) && raw.v === version) this.plans = raw;
+    } catch {
+      // Offline, or index.html served in place of the file; the next search or listing tries again
+    }
   }
 
   searchZcta(query: string, limit = 8): ZctaEntry[] {

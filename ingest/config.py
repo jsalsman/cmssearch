@@ -70,6 +70,9 @@ class IngestConfig:
     # Resolved at runtime by ingest.region.resolve_region_scope(); None or inactive = nationwide.
     region_scope: "RegionScope | None" = None
 
+    # "d1" = Cloudflare D1 + Pages Functions; "static" = whole directory as static files, no database.
+    site_mode: str = "d1"
+
     # Runtime flags
     sample_mode: bool = False
     skip_pages_deploy: bool = False
@@ -110,4 +113,5 @@ class IngestConfig:
             pages_branch=os.environ.get("CLOUDFLARE_PAGES_BRANCH", "main").strip(),
             region_county_fips=os.environ.get("INGEST_COUNTY_FIPS", "").strip(),
             region_zip5=os.environ.get("INGEST_ZIP5_FILTER", "").strip(),
+            site_mode=os.environ.get("SITE_MODE", "").strip().lower() or "d1",
         )

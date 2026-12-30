@@ -1,4 +1,4 @@
-import { fetchLocationDetail } from "../api";
+import type { Directory, LatLon } from "../directory";
 import type { LocationDetailResponse, PractitionerSummary } from "../types";
 
 export class FacilityDrawer {
@@ -11,9 +11,11 @@ export class FacilityDrawer {
   private abortController: AbortController | null = null;
   private currentDetail: LocationDetailResponse | null = null;
   private previousFocusEl: HTMLElement | null = null;
+  private directory: Directory;
   private onCloseCb: () => void;
 
-  constructor(onClose: () => void) {
+  constructor(directory: Directory, onClose: () => void) {
+    this.directory = directory;
     this.onCloseCb = onClose;
     this.drawerEl = document.getElementById("facility-drawer") as HTMLElement;
     this.titleEl = document.getElementById("drawer-title") as HTMLElement;
@@ -30,7 +32,8 @@ export class FacilityDrawer {
     });
   }
 
-  public async open(locationId: number): Promise<void> {
+  /** `near` is where the facility is, if known; the static site needs it to find a facility not yet loaded. */
+  public async open(locationId: number, near: LatLon | null = null): Promise<void> {
     if (this.abortController) {
       this.abortController.abort();
     }
@@ -52,10 +55,10 @@ export class FacilityDrawer {
     this.closeBtn.focus();
 
     try {
-      const detail = await fetchLocationDetail(locationId, controller.signal);
+      const detail = await this.directory.locationDetail(locationId, near, controller.signal);
       if (controller.signal.aborted || this.abortController !== controller) return;
       this.currentDetail = detail;
-      this.render(detail);
+      this.render(detail, controller.signal);
     } catch (err) {
       if (
         (err as Error).name === "AbortError" ||
@@ -84,7 +87,7 @@ export class FacilityDrawer {
     this.onCloseCb();
   }
 
-  private render(detail: LocationDetailResponse): void {
+  private render(detail: LocationDetailResponse, signal: AbortSignal): void {
     const { location, organization, specialties, networks, practitioners, practitioners_truncated } =
       detail;
 
@@ -198,69 +201,150 @@ export class FacilityDrawer {
     }
     this.bodyEl.appendChild(netSec);
 
-    // 4. Filterable Practitioners Roster
+    // 4. Filterable Practitioners Roster (part of the response, or loaded live from the CMS API)
     const pracSec = document.createElement("div");
     pracSec.className = "drawer-section";
-    const totalCount = Math.max(location.practitioner_count, practitioners.length);
-    const headingLabel = practitioners_truncated
-      ? `Practitioners at this Location (showing ${practitioners.length} of ${totalCount})`
-      : `Practitioners at this Location (${practitioners.length})`;
-    pracSec.innerHTML = `
-      <div class="roster-header">
-        <h3>${escapeHtml(headingLabel)}</h3>
-      </div>
-    `;
-
-    if (practitioners.length === 0) {
-      const none = document.createElement("p");
-      none.className = "muted-note";
-      none.textContent = "No individual practitioners listed at this facility.";
-      pracSec.appendChild(none);
-    } else {
-      const controls = document.createElement("div");
-      controls.className = "roster-controls";
-      controls.innerHTML = `
-        <input id="drawer-prac-filter" type="search" aria-label="Filter practitioners at this location" placeholder="Filter by clinician name, specialty, or language..." />
-        <label class="roster-accept-toggle">
-          <input id="drawer-prac-accepting" type="checkbox" />
-          <span>Accepting only</span>
-        </label>
-      `;
-      pracSec.appendChild(controls);
-
-      const listEl = document.createElement("ul");
-      listEl.className = "practitioner-list";
-      pracSec.appendChild(listEl);
-
-      const filterInput = controls.querySelector("#drawer-prac-filter") as HTMLInputElement;
-      const acceptCheck = controls.querySelector("#drawer-prac-accepting") as HTMLInputElement;
-
-      const renderRoster = () => {
-        const q = filterInput.value.trim().toLowerCase();
-        const acceptOnly = acceptCheck.checked;
-        const filtered = practitioners.filter((p) => {
-          if (acceptOnly && !p.accepting_new_patients) return false;
-          if (!q) return true;
-          const hay = [
-            p.name,
-            p.credentials,
-            p.npi,
-            ...p.specialties,
-            ...p.languages,
-          ]
-            .join(" ")
-            .toLowerCase();
-          return hay.includes(q);
-        });
-        this.renderPractitionerItems(listEl, filtered);
-      };
-
-      filterInput.addEventListener("input", renderRoster);
-      acceptCheck.addEventListener("change", renderRoster);
-      renderRoster();
-    }
-
     this.bodyEl.appendChild(pracSec);
+    const fhirId = location.fhir_id;
+    if (this.directory.roster && fhirId && location.practitioner_count > 0) {
+      void this.loadLiveRoster(pracSec, fhirId, location.practitioner_count, signal);
+    } else {
+      this.renderRoster(
+        pracSec,
+        practitioners,
+        Math.max(location.practitioner_count, practitioners.length),
+        Boolean(practitioners_truncated),
+      );
+    }
+  }
+
+  private async loadLiveRoster(
+    section: HTMLElement,
+    fhirId: string,
+    expected: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { directory } = this;
+    const loaded = new Map<string, PractitionerSummary>();
+    let next: string | null = null;
+
+    const status = document.createElement("div");
+    status.className = "roster-status";
+    status.setAttribute("aria-live", "polite");
+    let refreshList: ((list: PractitionerSummary[], total: number, partial: boolean) => void) | null = null;
+
+    const heading = document.createElement("h3");
+    heading.textContent = `Practitioners at this Location (${expected})`;
+    section.append(heading, status);
+
+    const button = (label: string): void => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-ghost";
+      btn.textContent = label;
+      btn.addEventListener("click", () => void load());
+      status.appendChild(btn);
+    };
+
+    const load = async (): Promise<void> => {
+      status.textContent = "Loading clinicians from the CMS directory...";
+      try {
+        const page = await directory.roster?.(fhirId, next, signal);
+        if (!page || signal.aborted) return;
+        for (const p of page.practitioners) {
+          if (!loaded.has(p.id)) loaded.set(p.id, p);
+        }
+        next = page.next;
+        status.textContent = "";
+        const list = [...loaded.values()];
+        const total = next ? Math.max(expected, list.length) : list.length;
+        if (refreshList) {
+          refreshList(list, total, next !== null);
+        } else {
+          heading.remove();
+          refreshList = this.renderRoster(section, list, total, next !== null);
+          section.appendChild(status);
+        }
+        if (next) button("Load more clinicians");
+      } catch {
+        if (signal.aborted) return;
+        status.textContent = "The CMS directory did not respond, so clinicians could not be listed. ";
+        button("Try again");
+      }
+    };
+    await load();
+  }
+
+  /** Render the roster and return a function that replaces its contents, keeping any filter the user typed. */
+  private renderRoster(
+    pracSec: HTMLElement,
+    initial: PractitionerSummary[],
+    initialTotal: number,
+    initialPartial: boolean,
+  ): (list: PractitionerSummary[], total: number, partial: boolean) => void {
+    let practitioners = initial;
+    const header = document.createElement("div");
+    header.className = "roster-header";
+    const heading = document.createElement("h3");
+    header.appendChild(heading);
+    pracSec.appendChild(header);
+    const setHeading = (total: number, partial: boolean) => {
+      heading.textContent = partial
+        ? `Practitioners at this Location (showing ${practitioners.length} of ${total})`
+        : `Practitioners at this Location (${practitioners.length})`;
+    };
+
+    const none = document.createElement("p");
+    none.className = "muted-note";
+    pracSec.appendChild(none);
+
+    const controls = document.createElement("div");
+    controls.className = "roster-controls";
+    controls.innerHTML = `
+      <input id="drawer-prac-filter" type="search" aria-label="Filter practitioners at this location" placeholder="Filter by clinician name, specialty, or language..." />
+      <label class="roster-accept-toggle">
+        <input id="drawer-prac-accepting" type="checkbox" />
+        <span>Accepting only</span>
+      </label>
+    `;
+    pracSec.appendChild(controls);
+
+    const listEl = document.createElement("ul");
+    listEl.className = "practitioner-list";
+    pracSec.appendChild(listEl);
+
+    const filterInput = controls.querySelector("#drawer-prac-filter") as HTMLInputElement;
+    const acceptCheck = controls.querySelector("#drawer-prac-accepting") as HTMLInputElement;
+
+    const applyFilter = () => {
+      const q = filterInput.value.trim().toLowerCase();
+      const acceptOnly = acceptCheck.checked;
+      const filtered = practitioners.filter((p) => {
+        if (acceptOnly && !p.accepting_new_patients) return false;
+        if (!q) return true;
+        const hay = [p.name, p.credentials, p.npi, ...p.specialties, ...p.languages].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+      this.renderPractitionerItems(listEl, filtered);
+    };
+
+    filterInput.addEventListener("input", applyFilter);
+    acceptCheck.addEventListener("change", applyFilter);
+    // A live roster can start with an empty page and fill in later, so the list is always there, just hidden
+    const show = (list: PractitionerSummary[], total: number, partial: boolean) => {
+      practitioners = list;
+      const empty = list.length === 0;
+      none.textContent = partial
+        ? "No current practitioners among those loaded so far."
+        : "No individual practitioners listed at this facility.";
+      none.classList.toggle("hidden", !empty);
+      controls.classList.toggle("hidden", empty);
+      listEl.classList.toggle("hidden", empty);
+      setHeading(total, partial);
+      applyFilter();
+    };
+    show(initial, initialTotal, initialPartial);
+    return show;
   }
 
   private renderPractitionerItems(container: HTMLElement, list: PractitionerSummary[]): void {

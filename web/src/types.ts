@@ -53,6 +53,8 @@ export interface PlansBundle {
   networks: NetworkItem[];
   /** Present when the ingest was limited to a region (e.g. one county). */
   region?: RegionView;
+  /** Static site only: release version, equal to the data files' "v". */
+  v?: string;
 }
 
 export interface LocationPin {
@@ -66,11 +68,20 @@ export interface LocationPin {
   lat: number;
   lon: number;
   org_id: string | null;
+  /** Managing organization; only the static site includes it in search results. */
+  org_name?: string;
   provider_type: "organization" | "individual";
   accepting_new_patients: boolean;
   practitioner_count: number;
   primary_specialty: string;
   distance_miles?: number;
+}
+
+/** Listings summarized at one point, for views too wide to load every listing (static site only). */
+export interface DensityPoint {
+  lat: number;
+  lon: number;
+  count: number;
 }
 
 export interface BboxResponse {
@@ -80,6 +91,8 @@ export interface BboxResponse {
   limit: number;
   release_date: string;
   manifest_hash?: string;
+  /** When present, the map draws these totals and `pins` holds only the nearest matches; `count` is approximate. */
+  density?: DensityPoint[];
 }
 
 export interface PractitionerSummary {
@@ -154,6 +167,8 @@ export interface SearchMatch {
   practitioner_count: number;
   primary_specialty: string;
   matched_practitioners: string[];
+  /** Set when the match is a clinician from the live CMS API rather than a facility. */
+  clinician?: { name: string; specialty: string };
 }
 
 export interface SearchResponse {
@@ -183,4 +198,7 @@ export interface AppFilterState {
   providerType: "all" | "organization" | "individual";
   acceptingOnly: boolean;
   selectedLocationId: number | null;
+  /** Where the selected facility is, so a shared link can open it without a database lookup. */
+  selectedLat: number | null;
+  selectedLon: number | null;
 }
