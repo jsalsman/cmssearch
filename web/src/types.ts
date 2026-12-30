@@ -53,7 +53,7 @@ export interface PlansBundle {
   networks: NetworkItem[];
   /** Present when the ingest was limited to a region (e.g. one county). */
   region?: RegionView;
-  /** Static site only: release version, equal to the data files' "v". */
+  /** Release version, equal to the data files' "v". */
   v?: string;
 }
 
@@ -68,8 +68,8 @@ export interface LocationPin {
   lat: number;
   lon: number;
   org_id: string | null;
-  /** Managing organization; only the static site includes it in search results. */
-  org_name?: string;
+  /** Managing organization. */
+  org_name: string;
   provider_type: "organization" | "individual";
   accepting_new_patients: boolean;
   practitioner_count: number;
@@ -77,11 +77,25 @@ export interface LocationPin {
   distance_miles?: number;
 }
 
-/** Listings summarized at one point, for views too wide to load every listing (static site only). */
+/** Listings summarized at one point, for views too wide to load every listing. */
 export interface DensityPoint {
   lat: number;
   lon: number;
   count: number;
+}
+
+export interface BboxQueryParams {
+  north: number;
+  south: number;
+  east: number;
+  west: number;
+  specialtyIds?: number[];
+  networkIds?: number[];
+  providerType?: "all" | "organization" | "individual";
+  acceptingNewPatients?: boolean;
+  originLat?: number | null;
+  originLon?: number | null;
+  radiusMiles?: number;
 }
 
 export interface BboxResponse {
@@ -90,11 +104,10 @@ export interface BboxResponse {
   truncated: boolean;
   limit: number;
   release_date: string;
-  manifest_hash?: string;
   /** When present, the map draws these totals and `pins` holds only the nearest matches; `count` is approximate. */
   density?: DensityPoint[];
-  /** Static site only: `pins` starts with this many that list clinicians or specialties, then the rest. */
-  with_care_info?: number;
+  /** `pins` starts with this many that list clinicians or specialties, then the rest. */
+  with_care_info: number;
 }
 
 export interface PractitionerSummary {
@@ -149,8 +162,6 @@ export interface LocationDetailResponse {
     display_name: string;
   }>;
   networks: NetworkSummary[];
-  practitioners: PractitionerSummary[];
-  practitioners_truncated?: boolean;
   release_date: string;
 }
 
@@ -168,21 +179,8 @@ export interface SearchMatch {
   accepting_new_patients: boolean;
   practitioner_count: number;
   primary_specialty: string;
-  matched_practitioners: string[];
   /** Set when the match is a clinician from the live CMS API rather than a facility. */
   clinician?: { name: string; specialty: string };
-}
-
-export interface SearchResponse {
-  query: string;
-  results: SearchMatch[];
-  release_date: string;
-}
-
-export interface MetaResponse {
-  release_date: string;
-  manifest_hash: string;
-  updated_at: string;
 }
 
 export interface AppFilterState {
@@ -200,7 +198,7 @@ export interface AppFilterState {
   providerType: "all" | "organization" | "individual";
   acceptingOnly: boolean;
   selectedLocationId: number | null;
-  /** Where the selected facility is, so a shared link can open it without a database lookup. */
+  /** Where the selected facility is, so a shared link can open it by loading just the tile around that point. */
   selectedLat: number | null;
   selectedLon: number | null;
 }

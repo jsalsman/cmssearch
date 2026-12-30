@@ -8,14 +8,12 @@ Usage:
 Needs GCP_PROJECT_ID and GCP_REGION (or --project/--region) and an authenticated gcloud. Stdlib only.
 
 The ETA is phase-based. Phases not yet reached use the rough priors below; the current phase uses its
-observed rate (resources ingested, Census batches, D1 API calls), so the estimate tightens as the run
-proceeds. The D1 call count is estimated from the transform's table counts and ROW_BYTES.
+observed rate (resources ingested, Census batches), so the estimate tightens as the run proceeds.
 """
 
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 import math
 import os
@@ -40,46 +38,24 @@ RESOURCE_WEIGHTS = {
     "08-OrganizationAffiliation": 0.061,
 }
 
-# Rough SQL-literal bytes per upserted row; used only to estimate the number of D1 API calls.
-ROW_BYTES = {
-    "organizations": 100,
-    "locations": 300,
-    "practitioners": 130,
-    "location_practitioners": 60,
-    "specialties": 60,
-    "location_specialties": 30,
-    "insurance_plans": 150,
-    "networks": 120,
-    "plan_networks": 30,
-    "location_networks": 30,
-    "name_fts_source": 400,
-    "_rtree": 90,
-}
-# Mirrors ingest defaults: D1_BATCH_SIZE rows/statement, 45 KB statements, 60 KB / 20 statements per call.
-D1_BATCH_ROWS, D1_STMT_BYTES, D1_CALL_BYTES, D1_CALL_STMTS = 200, 45_000, 60_000, 20
-
 PRIOR = {
     "ingest_s": 60 * 60,  # all 7 downloads (~3.1 GB) + DuckDB stream ingest (~41 GB uncompressed)
     "geocode_fraction": 0.14,  # 2026-12-09 release: 376k of 2.69M Location records lack a position
     "geocode_batch_s": 20.0,  # seconds per 1,000-address Census batch
     "export_s": 5 * 60,  # geocode summary -> Parquet export / plans.json
-    "d1_calls": 60_000,  # used until table counts are known
-    "d1_calls_per_s": 2.5,
-    "finish_s": 5 * 60,  # snapshot upload to GCS + Pages deploy
+    "finish_s": 5 * 60,  # snapshot upload to GCS + site build + Pages deploy
 }
-PHASES = ["ingest", "geocode", "export", "d1", "finish"]
+PHASES = ["ingest", "geocode", "export", "finish"]
 PHASE_LABEL = {
     "start": "starting",
     "ingest": "download + ingest",
     "geocode": "geocoding",
     "export": "export snapshot",
-    "d1": "D1 sync",
     "finish": "snapshot upload + site build + Pages deploy",
     "done": "done",
 }
 
 RE_INGESTED = re.compile(r"Stream-ingested (\S+): (\d+) projected rows")
-RE_TABLE_COUNTS = re.compile(r"Transform complete\. Table counts: (\{.*\})")
 
 
 def parse_ts(raw: str) -> datetime:
@@ -102,22 +78,6 @@ def gcloud_json(args: list[str]) -> object:
     return json.loads(out or "null")
 
 
-def estimate_d1_calls(counts: dict[str, int]) -> int:
-    total = 0
-    for tbl, rows in counts.items():
-        b = ROW_BYTES.get(tbl, 100)
-        per_stmt = max(1, min(D1_BATCH_ROWS, D1_STMT_BYTES // b))
-        if tbl == "name_fts_source":  # FTS batches go out as their own atomic DELETE+INSERT call
-            total += math.ceil(rows / per_stmt)
-            continue
-        per_call = max(1, min(D1_CALL_STMTS, D1_CALL_BYTES // (per_stmt * b)))
-        total += math.ceil(rows / (per_stmt * per_call))
-    locs = counts.get("locations", 0)
-    rt_stmt = max(1, min(D1_BATCH_ROWS, D1_STMT_BYTES // ROW_BYTES["_rtree"]))
-    total += math.ceil(locs / (rt_stmt * max(1, D1_CALL_BYTES // (rt_stmt * ROW_BYTES["_rtree"]))))
-    return total
-
-
 @dataclass
 class State:
     attempt: int = 0
@@ -126,10 +86,6 @@ class State:
     resources_done: dict[str, int] = field(default_factory=dict)
     location_rows: int | None = None
     census_calls: int = 0
-    table_counts: dict[str, int] | None = None
-    d1_calls: int = 0
-    d1_skipped: bool = False
-    static: bool = False  # SITE_MODE=static: no D1 phase
     failed: bool = False
     manifest_checked: bool = False
 
@@ -138,9 +94,7 @@ class State:
         self.started.setdefault(phase, ts)
 
     def feed(self, line: str, ts: datetime) -> None:
-        if "Site mode: static" in line:
-            self.static = self.d1_skipped = True
-        elif "Checking CMS NPD manifest" in line or "Running in --sample mode" in line:
+        if "Checking CMS NPD manifest" in line or "Running in --sample mode" in line:
             self.manifest_checked = True
         elif "Manifest release_date=" in line:
             self.enter("ingest", ts)
@@ -156,27 +110,9 @@ class State:
             self.census_calls += 1
         elif "Geocoding summary:" in line:
             self.enter("export", ts)
-        elif m := RE_TABLE_COUNTS.search(line):
-            try:
-                self.table_counts = {str(k): int(v) for k, v in ast.literal_eval(m.group(1)).items()}
-            except (ValueError, SyntaxError):
-                pass
-            self.enter("finish" if self.static else "d1", ts)
-        elif "Rebuilding the static site from stored snapshot" in line:
+        elif "Transform complete." in line or "Rebuilding the static site from stored snapshot" in line:
             self.enter("finish", ts)
-        elif "D1 already holds release" in line:
-            self.d1_skipped = True
-            self.enter("finish", ts)
-        elif self.phase == "d1" and "HTTP Request: POST" in line and "/d1/database/" in line:
-            self.d1_calls += 1
-        elif "D1 sync complete" in line or "Resuming Cloudflare Pages deployment only" in line:
-            self.enter("finish", ts)
-        elif (
-            "Ingest run succeeded" in line
-            or "Static site run succeeded" in line
-            or "already synced and deployed; exiting" in line
-            or "is already deployed; exiting" in line
-        ):
+        elif "Static site run succeeded" in line or "is already deployed; exiting" in line:
             self.enter("done", ts)
         elif "Traceback (most recent call last)" in line or "Container called exit(1)" in line:
             self.failed = True
@@ -185,9 +121,6 @@ class State:
     def _geocode_batches_est(self) -> int:
         rows = self.location_rows or 50_000
         return max(1, math.ceil(rows * PRIOR["geocode_fraction"] / 1000))
-
-    def _d1_calls_est(self) -> int:
-        return estimate_d1_calls(self.table_counts) if self.table_counts else PRIOR["d1_calls"]
 
     def remaining(self, phase: str, now: datetime) -> float:
         current = phase == self.phase
@@ -203,12 +136,6 @@ class State:
             return (est - self.census_calls) * per
         if phase == "export":
             return max(30.0, PRIOR["export_s"] - t_in)
-        if phase == "d1":
-            if self.d1_skipped:
-                return 0.0
-            est = max(self._d1_calls_est(), self.d1_calls + 1)
-            rate = self.d1_calls / t_in if current and self.d1_calls >= 20 and t_in > 0 else PRIOR["d1_calls_per_s"]
-            return (est - self.d1_calls) / rate
         if phase == "finish":
             return max(30.0, PRIOR["finish_s"] - t_in)
         return 0.0
@@ -231,10 +158,6 @@ class State:
             return f"{len(self.resources_done)}/{len(RESOURCE_WEIGHTS)} resources; now {pending[0] if pending else '-'}"
         if self.phase == "geocode":
             return f"Census batches {self.census_calls}/<= ~{self._geocode_batches_est()}"
-        if self.phase == "d1":
-            est = self._d1_calls_est()
-            pct = 100.0 * self.d1_calls / est if est else 0.0
-            return f"D1 calls {self.d1_calls}/~{est} ({min(pct, 99.9):.1f}%)"
         return ""
 
 
@@ -335,8 +258,6 @@ def main() -> int:
             if done:
                 verdict = "SUCCEEDED" if succeeded else f"FAILED (failedCount={failed_n})"
                 print(f"Execution {name} finished: {verdict} after {fmt_dur(elapsed)}")
-                if state.table_counts and state.phase == "done" and not state.static:
-                    print(f"(D1 call estimate was ~{estimate_d1_calls(state.table_counts)}; actual counted {state.d1_calls})")
                 return 0 if succeeded else 1
             time.sleep(args.interval)
     except KeyboardInterrupt:

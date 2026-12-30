@@ -1,7 +1,7 @@
 import "./style.css";
 import { FacilityDrawer } from "./components/facilityDrawer";
 import { MapView, type MapBounds } from "./components/mapView";
-import { openDirectory } from "./directory";
+import { Directory } from "./directory";
 import {
   ReferenceDataStore,
   type PlanSuggestion,
@@ -214,9 +214,16 @@ async function bootstrap(): Promise<void> {
   let nameDebounce: number | null = null;
   let latestPins: LocationPin[] = [];
 
-  // Load static reference bundles fault-tolerantly, then find out which data source this deployment has
+  // Load reference bundles fault-tolerantly, then the index of this release's data files
   await refData.loadAll();
-  const directory = await openDirectory(refData);
+  let directory: Directory;
+  try {
+    directory = await Directory.open(refData);
+  } catch (err) {
+    console.error(err);
+    resultsSummaryEl.textContent = "The provider directory could not be loaded. Please reload the page.";
+    return;
+  }
   const showRelease = () => {
     metaReleaseEl.textContent = `CMS NPD Release: ${directory.releaseDate || "local preview"}`;
   };
@@ -409,7 +416,7 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  function renderResultsList(pins: LocationPin[], withCareInfo = 0): void {
+  function renderResultsList(pins: LocationPin[], withCareInfo: number): void {
     resultsListEl.innerHTML = "";
     if (pins.length === 0) {
       resultsListEl.innerHTML = `
@@ -620,7 +627,6 @@ async function bootstrap(): Promise<void> {
           m.primary_specialty,
           m.org_name && m.org_name !== m.name ? m.org_name : "",
           where,
-          m.matched_practitioners.length > 0 ? `Clinicians: ${m.matched_practitioners.join(", ")}` : "",
         ];
     return { title: m.clinician?.name ?? m.name, subtitle: parts.filter(Boolean).join(" · ") };
   };
@@ -646,10 +652,6 @@ async function bootstrap(): Promise<void> {
         const places = await directory.searchNames(q, { lat, lon }, controller.signal);
         if (stale()) return;
         if (places.length > 0) nameCombo.render(places, formatMatch);
-        if (!directory.searchClinicians) {
-          if (places.length === 0) nameCombo.renderEmpty("No matching doctors or hospitals found.");
-          return;
-        }
 
         // Facilities show at once; clinicians come from the live CMS API and are added below them
         if (places.length === 0) nameCombo.renderEmpty("Searching clinicians in the CMS directory...");

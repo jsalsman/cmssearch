@@ -1,61 +1,17 @@
 /**
- * Where the app gets provider data: the D1-backed Pages Functions API, or static files plus the CMS API.
- * Both serve the same UI; openDirectory() picks whichever this deployment has.
+ * Where the app gets provider data: listings, filters and facility search from the site's static files, clinicians from
+ * the public CMS FHIR API.
  */
-import {
-  fetchBbox,
-  fetchLocationDetail,
-  fetchMeta,
-  fetchNameSearch,
-  setApiReleaseVersion,
-  type BboxQueryParams,
-} from "./api";
 import type { ReferenceDataStore } from "./data/reference";
 import { fetchRoster, searchClinicians, wordsMatched, type ClinicianPlace, type RosterPage } from "./static/cmsApi";
 import { displayName, haversineMiles, StaticStore, tokenize, type LatLon, type Listing } from "./static/store";
-import type { BboxResponse, LocationDetailResponse, NetworkSummary, SearchMatch } from "./types";
+import type { BboxQueryParams, BboxResponse, LocationDetailResponse, NetworkSummary, SearchMatch } from "./types";
 
 export type { LatLon };
-
-export interface Directory {
-  releaseDate: string;
-  search(params: BboxQueryParams, signal: AbortSignal): Promise<BboxResponse>;
-  locationDetail(id: number, near: LatLon | null, signal: AbortSignal): Promise<LocationDetailResponse>;
-  searchNames(query: string, center: LatLon, signal: AbortSignal): Promise<SearchMatch[]>;
-  /** Present when clinicians are found through a separate, slower lookup than facilities. */
-  searchClinicians?(query: string, center: LatLon, signal: AbortSignal): Promise<SearchMatch[]>;
-  /** Present when a location's clinicians are loaded separately from its details. */
-  roster?(locationFhirId: string, next: string | null, signal: AbortSignal): Promise<RosterPage>;
-}
 
 const NAME_RESULTS = 15;
 const CLINICIAN_RESULTS = 8;
 const PLANS_PER_NETWORK = 8;
-
-export async function openDirectory(refData: ReferenceDataStore): Promise<Directory> {
-  const store = await StaticStore.open();
-  if (!store) return openD1Directory();
-  await refData.alignPlans(store.version);
-  return new StaticDirectory(store, refData);
-}
-
-async function openD1Directory(): Promise<Directory> {
-  const meta = await fetchMeta().catch(() => null);
-  const dir: Directory = {
-    releaseDate: meta?.release_date && meta.release_date !== "unseeded" ? meta.release_date : "",
-    async search(params, signal) {
-      const resp = await fetchBbox(params, signal);
-      if (resp.release_date && resp.release_date !== "unseeded") {
-        setApiReleaseVersion(resp.release_date, resp.manifest_hash);
-        dir.releaseDate = resp.release_date;
-      }
-      return resp;
-    },
-    locationDetail: (id, _near, signal) => fetchLocationDetail(id, signal),
-    searchNames: async (query, _center, signal) => (await fetchNameSearch(query, signal)).results,
-  };
-  return dir;
-}
 
 /** Same value as stable_int_id("loc", id) in ingest/config.py, so API results share ids with the tiles. */
 async function locationIntId(fhirId: string): Promise<number> {
@@ -66,11 +22,17 @@ async function locationIntId(fhirId: string): Promise<number> {
   return val || 1;
 }
 
-class StaticDirectory implements Directory {
+export class Directory {
   private specById: Map<number, { code: string; name: string }>;
   private nameByNucc: Map<string, string>;
 
-  constructor(
+  static async open(refData: ReferenceDataStore): Promise<Directory> {
+    const store = await StaticStore.open();
+    await refData.alignPlans(store.version);
+    return new Directory(store, refData);
+  }
+
+  private constructor(
     private store: StaticStore,
     private refData: ReferenceDataStore,
   ) {
@@ -106,7 +68,6 @@ class StaticDirectory implements Directory {
         return s ? [{ id: sid, nucc_code: s.code, display_name: s.name }] : [];
       }),
       networks: this.networkSummaries(found.networkIds),
-      practitioners: [],
       release_date: this.store.releaseDate,
     };
   }
@@ -137,7 +98,7 @@ class StaticDirectory implements Directory {
   async searchNames(query: string, center: LatLon, signal: AbortSignal): Promise<SearchMatch[]> {
     const listings = await this.store.searchNames(query, center, NAME_RESULTS);
     signal.throwIfAborted();
-    return listings.map((l) => ({ ...l, matched_practitioners: [] }));
+    return listings;
   }
 
   async searchClinicians(query: string, center: LatLon, signal: AbortSignal): Promise<SearchMatch[]> {
@@ -177,11 +138,7 @@ class StaticDirectory implements Directory {
           specialty_ids: [],
         };
         this.store.remember(listing);
-        return {
-          ...listing,
-          matched_practitioners: [],
-          clinician: { name: hit.name, specialty: hit.specialty },
-        };
+        return { ...listing, clinician: { name: hit.name, specialty: hit.specialty } };
       }),
     );
   }

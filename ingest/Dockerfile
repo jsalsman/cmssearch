@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for Google Cloud Run Job: CMS NPD Periodic Diff Ingest + Pages Deploy
+# Multi-stage Dockerfile for Google Cloud Run Job: CMS NPD ingest + static site deploy
 # Build from repository root:
 #   gcloud builds submit --config=cloudbuild.yaml --substitutions=_IMAGE_URI="${IMAGE_URI}" .
 #   # or locally:
@@ -15,7 +15,7 @@ RUN npm --prefix web ci
 COPY web/ ./web/
 RUN npm --prefix web run build
 
-# Stage 2: Runtime container (Python 3.12 + DuckDB + Wrangler for Cloudflare Pages + Functions deploy)
+# Stage 2: Runtime container (Python 3.12 + DuckDB + Wrangler for the Cloudflare Pages deploy)
 FROM python:3.12-slim AS runtime
 
 # Keep DuckDB memory_limit conservative (6GB on 16GiB Cloud Run) because /tmp is in-memory tmpfs
@@ -24,7 +24,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DUCKDB_MEMORY_LIMIT=6GB \
     DUCKDB_THREADS=4 \
     INGEST_WORK_DIR=/tmp/cmssearch-work \
-    CLOUDFLARE_D1_DATABASE_NAME=cmssearch \
     CLOUDFLARE_PAGES_PROJECT_NAME=cmssearch
 
 # Install Node.js 22 and pinned Wrangler for Cloudflare Pages deployment
@@ -48,9 +47,6 @@ RUN pip install --no-cache-dir -r ingest/requirements.txt
 
 COPY scripts/ ./scripts/
 COPY ingest/ ./ingest/
-COPY migrations/ ./migrations/
-COPY functions/ ./functions/
-COPY wrangler.toml ./wrangler.toml
 COPY --from=web-builder /app/web/dist ./web/dist
 COPY web/public/data/ ./web/public/data/
 

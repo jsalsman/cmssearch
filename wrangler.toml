@@ -1,9 +1,0 @@
-name = "cmssearch"
-compatibility_date = "2025-11-01"
-pages_build_output_dir = "web/dist"
-
-[[d1_databases]]
-binding = "DB"
-database_name = "cmssearch"
-database_id = "00000000-0000-0000-0000-000000000000"
-migrations_dir = "migrations"
