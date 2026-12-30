@@ -68,6 +68,7 @@ const LIST_LIMIT = 400;
 const WIDE_LIST_TARGET = 60;
 const WIDE_LIST_TILES = 12;
 const NAME_SEARCH_TILES = 16;
+const MAX_READ_ATTEMPTS = 4;
 
 /** Thrown when files from two different releases are mixed, i.e. the site was redeployed under this page. */
 class StaleDataError extends Error {}
@@ -148,6 +149,7 @@ export class StaticStore {
   private specialtyNames = new Map<number, string>();
   /** Set after a redeploy: copies the browser cached around the switch may be from the old release. */
   private skipHttpCache = false;
+  private indexReload: Promise<void> | null = null;
 
   /** Resolves to null when this deployment has no static data (i.e. it is the D1-backed site). */
   static async open(): Promise<StaticStore | null> {
@@ -184,6 +186,7 @@ export class StaticStore {
     if (index.format !== SUPPORTED_FORMAT) {
       throw new Error("The site was updated. Please reload the page.");
     }
+    if (index.v === this.index?.v) return; // same release: nothing loaded so far is out of date
     this.index = index;
     this.boxes = index.tiles.map(boxFromKey);
     let acc = 0;
@@ -198,16 +201,36 @@ export class StaticStore {
     this.files.clear();
   }
 
-  /** Run a read; if a redeploy swapped the files underneath us, reload the index and try once more. */
+  /**
+   * Run a read that may span several files, all against one index. If a redeploy swapped the files underneath us,
+   * reload the index and read again. A read also starts over when another one reloaded the index meanwhile: each of
+   * its files was valid when fetched, but tile numbers and network positions differ between releases.
+   */
   private async fresh<T>(read: () => Promise<T>): Promise<T> {
-    try {
-      return await read();
-    } catch (err) {
-      if (!(err instanceof StaleDataError)) throw err;
-      this.skipHttpCache = true;
-      await this.loadIndex();
-      return read();
+    let reloaded = false;
+    for (let attempt = 1; ; attempt++) {
+      const { index } = this;
+      try {
+        const result = await read();
+        if (this.index === index) return result;
+      } catch (err) {
+        if (this.index === index) {
+          if (!(err instanceof StaleDataError) || reloaded) throw err;
+          reloaded = true;
+          await this.reloadIndex();
+        }
+      }
+      if (attempt >= MAX_READ_ATTEMPTS) throw new Error("The site is being updated. Please try again.");
     }
+  }
+
+  /** Shared by reads that notice a redeploy at the same time. */
+  private reloadIndex(): Promise<void> {
+    this.skipHttpCache = true;
+    this.indexReload ??= this.loadIndex().finally(() => {
+      this.indexReload = null;
+    });
+    return this.indexReload;
   }
 
   /** Fetch a data file, rejecting one from any release other than the loaded index's. */
