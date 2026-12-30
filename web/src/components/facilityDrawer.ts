@@ -293,15 +293,10 @@ export class FacilityDrawer {
         ? `Practitioners at this Location (showing ${practitioners.length} of ${total})`
         : `Practitioners at this Location (${practitioners.length})`;
     };
-    setHeading(initialTotal, initialPartial);
 
-    if (practitioners.length === 0) {
-      const none = document.createElement("p");
-      none.className = "muted-note";
-      none.textContent = "No individual practitioners listed at this facility.";
-      pracSec.appendChild(none);
-      return () => undefined;
-    }
+    const none = document.createElement("p");
+    none.className = "muted-note";
+    pracSec.appendChild(none);
 
     const controls = document.createElement("div");
     controls.className = "roster-controls";
@@ -335,12 +330,21 @@ export class FacilityDrawer {
 
     filterInput.addEventListener("input", applyFilter);
     acceptCheck.addEventListener("change", applyFilter);
-    applyFilter();
-    return (list, total, partial) => {
+    // A live roster can start with an empty page and fill in later, so the list is always there, just hidden
+    const show = (list: PractitionerSummary[], total: number, partial: boolean) => {
       practitioners = list;
+      const empty = list.length === 0;
+      none.textContent = partial
+        ? "No current practitioners among those loaded so far."
+        : "No individual practitioners listed at this facility.";
+      none.classList.toggle("hidden", !empty);
+      controls.classList.toggle("hidden", empty);
+      listEl.classList.toggle("hidden", empty);
       setHeading(total, partial);
       applyFilter();
     };
+    show(initial, initialTotal, initialPartial);
+    return show;
   }
 
   private renderPractitionerItems(container: HTMLElement, list: PractitionerSummary[]): void {
