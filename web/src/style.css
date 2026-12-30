@@ -565,6 +565,13 @@ body {
   border-radius: 999px;
 }
 
+.results-divider {
+  padding: 10px 4px 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
 .empty-results {
   padding: 28px 16px;
   text-align: center;

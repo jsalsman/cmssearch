@@ -32,6 +32,14 @@ type Row = [
   number, string, string, string, string, string, string, string, number, number, string, number, number, number[],
 ];
 
+/**
+ * Most CMS locations list nobody and no specialty (billing addresses, suppliers, plain street addresses). They stay on
+ * the map, but the results list puts the ones that help someone find care first.
+ */
+function hasCareInfo(l: Listing): boolean {
+  return l.practitioner_count > 0 || l.specialty_ids.length > 0;
+}
+
 interface Tile {
   hash: string;
   listings: Listing[];
@@ -395,12 +403,13 @@ export class StaticStore {
     const inView = (l: Listing) =>
       l.lat <= p.north && l.lat >= p.south && ranges.some(([w, e]) => l.lon >= w && l.lon <= e);
 
-    const collect = async (tileIds: number[]): Promise<LocationPin[]> => {
+    /** Matches in these tiles, nearest first within each group; the first `withCare` have care information. */
+    const collect = async (tileIds: number[]): Promise<{ pins: LocationPin[]; withCare: number }> => {
       const [loaded, takesNetwork] = await Promise.all([
         Promise.all(tileIds.map((i) => this.tile(i))),
         networkIds.length > 0 ? this.networkTests(networkIds, tileIds) : null,
       ]);
-      const out: LocationPin[] = [];
+      const out: Listing[] = [];
       for (let t = 0; t < tileIds.length; t++) {
         const { listings } = loaded[t];
         for (let row = 0; row < listings.length; row++) {
@@ -423,10 +432,10 @@ export class StaticStore {
       }
       const dist = (pin: LocationPin) =>
         pin.distance_miles ?? haversineMiles(center.lat, center.lon, pin.lat, pin.lon);
-      return out
-        .map((pin) => ({ pin, d: dist(pin) }))
-        .sort((a, b) => a.d - b.d || a.pin.id - b.pin.id)
-        .map((x) => x.pin);
+      const ranked = out
+        .map((pin) => ({ pin, care: hasCareInfo(pin), d: dist(pin) }))
+        .sort((a, b) => Number(b.care) - Number(a.care) || a.d - b.d || a.pin.id - b.pin.id);
+      return { pins: ranked.map((x) => x.pin), withCare: ranked.filter((x) => x.care).length };
     };
 
     const base = {
@@ -437,8 +446,8 @@ export class StaticStore {
     const candidates = [...upTo.keys()];
     const rows = candidates.reduce((sum, i) => sum + this.index.counts[i], 0);
     if (candidates.length <= MAX_DETAIL_TILES && (rows <= MAX_DETAIL_ROWS || candidates.length <= 4)) {
-      const pins = await collect(candidates);
-      return { ...base, pins, count: pins.length, truncated: pins.length > LIST_LIMIT };
+      const { pins, withCare } = await collect(candidates);
+      return { ...base, pins, with_care_info: withCare, count: pins.length, truncated: pins.length > LIST_LIMIT };
     }
 
     // Wide view: draw totals per tile, and list only the matches nearest the origin or map center
@@ -455,13 +464,13 @@ export class StaticStore {
       .sort((a, b) => a.d - b.d)
       .slice(0, WIDE_LIST_TILES)
       .map((x) => x.i);
-    let pins: LocationPin[] = [];
-    for (let k = 4; pins.length < WIDE_LIST_TARGET && k <= WIDE_LIST_TILES; k += 4) {
-      pins = await collect(nearest.slice(0, k));
+    let found: { pins: LocationPin[]; withCare: number } = { pins: [], withCare: 0 };
+    for (let k = 4; found.withCare < WIDE_LIST_TARGET && k <= WIDE_LIST_TILES; k += 4) {
+      found = await collect(nearest.slice(0, k));
       if (k >= nearest.length) break;
     }
-    pins = pins.slice(0, WIDE_LIST_TARGET);
-    return { ...base, pins, count: Math.max(total, pins.length), truncated: false, density };
+    const pins = found.pins.slice(0, WIDE_LIST_TARGET);
+    return { ...base, pins, with_care_info: found.withCare, count: Math.max(total, pins.length), truncated: false, density };
   }
 
   /** Find a listing by id: already loaded, near `hint`, or remembered from a CMS API search. */

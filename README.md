@@ -220,6 +220,7 @@ gcloud run jobs update cmssearch-npd-ingest \
 With `SITE_MODE=static` the job publishes the whole directory as static JSON files on Cloudflare Pages instead of loading D1. Pages does not charge for or limit static requests on the free plan, and this mode deploys no Pages Functions. About 2.7M locations come to roughly 13,000 files (the free plan allows 20,000 per site), and a city view downloads under 1 MB.
 
 - Names, organizations, addresses, phones, specialties, networks and plans are in the files, so the map, the filters and facility search need no server. Zoomed-out views show approximate totals per area.
+- The results list puts locations with clinicians or specialties first, nearest first within each group. About 73% of CMS locations list neither; they stay on the map and at the end of the list.
 - Clinician rosters and clinician-name search come live from the public CMS FHIR API (`https://directory.cms.gov/fhir`), called from the visitor's browser. If it is down, only those parts are missing. What a visitor types in the name box is therefore sent to CMS.
 - Specialties are also read from each clinician's own record (`Practitioner.qualification`), because most CMS roles do not list any. D1 mode still uses only the role.
 - The first run geocodes about 376,000 addresses through the free Census service, which takes about two hours. Results are cached in GCS, so later runs only look up new addresses.

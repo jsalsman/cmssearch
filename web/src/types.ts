@@ -93,6 +93,8 @@ export interface BboxResponse {
   manifest_hash?: string;
   /** When present, the map draws these totals and `pins` holds only the nearest matches; `count` is approximate. */
   density?: DensityPoint[];
+  /** Static site only: `pins` starts with this many that list clinicians or specialties, then the rest. */
+  with_care_info?: number;
 }
 
 export interface PractitionerSummary {
