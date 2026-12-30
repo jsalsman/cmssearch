@@ -2,6 +2,7 @@
   "name": "cmssearch",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "description": "Find a Doctor / Hospital web application backed by the CMS National Provider Directory (NPD)",
   "scripts": {
     "build:web": "npm --prefix web run build",
