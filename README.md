@@ -340,3 +340,9 @@ npx wrangler pages deploy web/dist --project-name=cmssearch --branch=main
 
 - **Provider Data**: [CMS National Provider Directory (NPD)](https://directory.cms.gov/downloads) public use files (HL7 FHIR US NDH). Network data in the CMS NPD preview release is partial; always confirm in-network coverage directly with the provider or insurer.
 - **Map & Vector Tiles**: Map data &copy; [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors; vector tiles by [OpenFreeMap](https://openfreemap.org).
+
+---
+
+## License
+
+The code is released under the [MIT License](LICENSE). Provider data and map data keep their own terms, listed above.
