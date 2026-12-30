@@ -387,7 +387,7 @@ async function bootstrap(): Promise<void> {
 
       latestPins = resp.pins;
       mapView.setPins(resp.pins, resp.density);
-      renderResultsList(resp.pins.slice(0, resp.limit));
+      renderResultsList(resp.pins.slice(0, resp.limit), resp.with_care_info);
       showRelease();
 
       const unit = resp.count === 1 ? "facility" : "facilities";
@@ -409,7 +409,7 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  function renderResultsList(pins: LocationPin[]): void {
+  function renderResultsList(pins: LocationPin[], withCareInfo = 0): void {
     resultsListEl.innerHTML = "";
     if (pins.length === 0) {
       resultsListEl.innerHTML = `
@@ -422,7 +422,14 @@ async function bootstrap(): Promise<void> {
     }
 
     const frag = document.createDocumentFragment();
-    for (const pin of pins) {
+    for (const [i, pin] of pins.entries()) {
+      if (i > 0 && i === withCareInfo) {
+        // Distances start over here, so say why
+        const divider = document.createElement("li");
+        divider.className = "results-divider";
+        divider.textContent = "No clinicians or specialties listed";
+        frag.appendChild(divider);
+      }
       const li = document.createElement("li");
       li.className = `result-card${pin.id === state.selectedLocationId ? " selected" : ""}`;
       li.dataset.id = String(pin.id);
