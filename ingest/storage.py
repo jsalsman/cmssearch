@@ -58,14 +58,6 @@ class StateStore:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
 
-    def delete(self, rel_path: str) -> None:
-        if self.is_gcs:
-            blob = self._bucket().blob(self._blob_name(rel_path))
-            if blob.exists():
-                blob.delete()
-            return
-        (self.local_dir / rel_path).unlink(missing_ok=True)
-
     def delete_directory(self, rel_prefix: str) -> None:
         if not rel_prefix.strip("/"):
             raise ValueError("Refusing to delete the whole state store")
@@ -140,8 +132,8 @@ def auto_detect_state_store(
 
     When running on Google Cloud Run Jobs with only Cloudflare secrets configured (no GCS_BUCKET env var),
     attempts to use or create `<gcp_project_id>-cmssearch-state` if the service account has GCS permissions,
-    and otherwise gracefully falls back to local ephemeral storage (while D1 `release_meta` still prevents
-    duplicate ingest runs).
+    and otherwise falls back to local storage. On Cloud Run that is lost after each run, so every run then
+    rebuilds and redeploys the site, geocoding included.
     """
     import logging
     import os
@@ -167,9 +159,9 @@ def auto_detect_state_store(
                 logger.info("Using auto-discovered GCS state bucket gs://%s", candidate)
                 return StateStore(gcs_bucket=candidate, gcs_prefix=gcs_prefix, local_dir=local_dir)
         except Exception as exc:
-            logger.info(
-                "No GCS_BUCKET set and default GCS bucket unavailable (%s); "
-                "using ephemeral local state with D1 release_meta check.",
+            logger.warning(
+                "No GCS_BUCKET set and default GCS bucket unavailable (%s); using ephemeral local state, "
+                "so the next run will download, geocode and deploy everything again.",
                 exc,
             )
 

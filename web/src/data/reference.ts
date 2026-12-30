@@ -87,7 +87,7 @@ export class ReferenceDataStore {
       : { version: 1, release_date: "", plans: [], networks: [] };
   }
 
-  /** Static site only: replace the plans if they are not from release `version`; keeps the old ones on failure. */
+  /** Replace the plans if they are not from release `version`; keeps the old ones on failure. */
   alignPlans(version: string): Promise<void> {
     if (this.plans.v === version) return Promise.resolve();
     this.plansReload ??= this.reloadPlans(version).finally(() => {

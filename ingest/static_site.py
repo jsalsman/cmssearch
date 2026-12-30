@@ -1,4 +1,4 @@
-"""Build a database-free site: the whole directory as static JSON files served by Cloudflare Pages.
+"""Build the published site: the whole directory as static JSON files served by Cloudflare Pages.
 
 Layout inside the deployed site (all paths under /data):
 
@@ -9,7 +9,7 @@ Layout inside the deployed site (all paths under /data):
                              other tile and a zoomed-out map can show counts without loading any
   s/nt/<network_id>.json     same for an insurance network
   s/q/<prefix>.json          name search postings: token -> delta-coded listing ordinals
-  plans.json                 plan and network names (also used by the D1 site), plus the release version "v" here
+  plans.json                 plan and network names, plus the release version "v"
   s/networks.json            network ids addressed by position from s/n files
 
 A row is [id, fhir_id, name, address, city, state, zip, phone, lat, lon, org_name, flags,
@@ -45,8 +45,8 @@ logger = logging.getLogger(__name__)
 # Bump when the file formats change, so an unchanged CMS release is still rebuilt and redeployed.
 STATIC_FORMAT_VERSION = 2
 
-# Snapshot tables this builder reads (the only ones a static-mode transform exports).
-STATIC_SNAPSHOT_TABLES = [
+# Snapshot tables this builder reads; the transform exports exactly these.
+SNAPSHOT_TABLES = [
     "organizations",
     "locations",
     "specialties",
@@ -444,7 +444,7 @@ def build_static_dist(web_dist_dir: Path, plans_json: Path, out_dir: Path, **bui
             f"Built SPA not found at {web_dist_dir}. Build the frontend (`npm run build:web`) first."
         )
     shutil.rmtree(out_dir, ignore_errors=True)
-    shutil.copytree(web_dist_dir, out_dir, ignore=shutil.ignore_patterns("release_meta.json"))
+    shutil.copytree(web_dist_dir, out_dir)
     data_dir = out_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     summary = build_static_data(data_dir=data_dir, **build_kwargs)

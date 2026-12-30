@@ -24,7 +24,7 @@ import zstandard as zstd
 from ingest.config import IngestConfig, stable_int_id
 from ingest.geocode import geocode_missing_locations, normalize_address_key, normalize_zip5
 from ingest.manifest import ReleaseManifest, download_release_file, validate_manifest
-from ingest.static_site import STATIC_SNAPSHOT_TABLES
+from ingest.static_site import SNAPSHOT_TABLES
 from ingest.storage import StateStore
 
 logger = logging.getLogger(__name__)
@@ -33,20 +33,6 @@ NEW_PATIENTS_EXT = "http://hl7.org/fhir/us/ndh/StructureDefinition/base-ext-newp
 NETWORK_REF_EXT = "http://hl7.org/fhir/us/ndh/StructureDefinition/base-ext-network-reference"
 NUCC_CODE_RE = re.compile(r"[0-9A-Z]{9}X")
 NPI_SYSTEM = "http://hl7.org/fhir/sid/us-npi"
-
-SNAPSHOT_TABLES = [
-    "organizations",
-    "locations",
-    "practitioners",
-    "location_practitioners",
-    "specialties",
-    "location_specialties",
-    "insurance_plans",
-    "networks",
-    "plan_networks",
-    "location_networks",
-    "name_fts_source",
-]
 
 
 def stream_ndjson_zst(path: Path) -> Iterator[dict[str, Any]]:
@@ -190,12 +176,7 @@ def _create_staging_tables(con: duckdb.DuckDBPyConnection) -> None:
             network_fhir_id VARCHAR
         );
         CREATE TABLE raw_practitioners (
-            id VARCHAR,
-            npi VARCHAR,
-            name VARCHAR,
-            credentials VARCHAR,
-            gender VARCHAR,
-            languages VARCHAR
+            id VARCHAR
         );
         CREATE TABLE raw_roles (
             practitioner_id VARCHAR,
@@ -469,86 +450,6 @@ def _ingest_insurance_plans(con: duckdb.DuckDBPyConnection, path: Path, batch_si
     return count
 
 
-def _ingest_practitioners(con: duckdb.DuckDBPyConnection, path: Path, batch_size: int = 50000) -> int:
-    schema = pa.schema(
-        [
-            ("id", pa.string()),
-            ("npi", pa.string()),
-            ("name", pa.string()),
-            ("credentials", pa.string()),
-            ("gender", pa.string()),
-            ("languages", pa.string()),
-        ]
-    )
-    buf: list[dict[str, Any]] = []
-    count = 0
-    for rec in stream_ndjson_zst(path):
-        if rec.get("active") is False:
-            continue
-        pid = str(rec.get("id") or "").strip()
-        if not pid:
-            continue
-
-        npi = ""
-        for ident in rec.get("identifier") or []:
-            if isinstance(ident, dict):
-                sys_url = str(ident.get("system") or "").lower()
-                if "npi" in sys_url or sys_url == NPI_SYSTEM:
-                    npi = str(ident.get("value") or "").strip()
-                    break
-
-        full_name = ""
-        credentials = ""
-        use_rank = {"official": 0, "usual": 1, "": 2, "nickname": 3, "temp": 4, "maiden": 5, "old": 6}
-        ranked_names = sorted(
-            [nm for nm in (rec.get("name") or []) if isinstance(nm, dict)],
-            key=lambda nm: use_rank.get(str(nm.get("use") or "").strip().lower(), 3),
-        )
-        for nm in ranked_names:
-            given = " ".join(str(x).strip() for x in (nm.get("given") or []) if str(x).strip())
-            family = str(nm.get("family") or "").strip()
-            text = str(nm.get("text") or "").strip()
-            candidate_name = " ".join(p for p in (given, family) if p).strip() or text
-            if candidate_name:
-                full_name = candidate_name
-                suffixes = [str(s).strip() for s in (nm.get("suffix") or []) if str(s).strip()]
-                credentials = ", ".join(suffixes)
-                break
-        if not full_name:
-            continue
-
-        gender = str(rec.get("gender") or "").strip().lower()
-        langs: list[str] = []
-        for comm in rec.get("communication") or []:
-            if not isinstance(comm, dict):
-                continue
-            if comm.get("text"):
-                langs.append(str(comm["text"]).strip())
-            else:
-                for coding in comm.get("coding") or []:
-                    if isinstance(coding, dict):
-                        val = str(coding.get("display") or coding.get("code") or "").strip()
-                        if val:
-                            langs.append(val)
-        lang_str = ", ".join(dict.fromkeys(langs))
-
-        buf.append(
-            {
-                "id": pid,
-                "npi": npi,
-                "name": full_name,
-                "credentials": credentials,
-                "gender": gender,
-                "languages": lang_str,
-            }
-        )
-        count += 1
-        if len(buf) >= batch_size:
-            _flush_arrow(con, "raw_practitioners", buf, schema)
-    _flush_arrow(con, "raw_practitioners", buf, schema)
-    return count
-
-
 def _qualification_nucc_codes(rec: dict[str, Any]) -> list[str]:
     """NUCC codes of a Practitioner's own specialties, else those attached to its state licenses."""
     own: list[str] = []
@@ -563,9 +464,8 @@ def _qualification_nucc_codes(rec: dict[str, Any]) -> list[str]:
 
 
 def _ingest_practitioner_specialties(con: duckdb.DuckDBPyConnection, path: Path, batch_size: int = 50000) -> int:
-    """Static mode: keep each active practitioner's id (no name or other personal details) and NUCC codes."""
-    text = ["id", "npi", "name", "credentials", "gender", "languages"]
-    prac_schema = pa.schema([(col, pa.string()) for col in text])
+    """Keep each active practitioner's id and NUCC codes; no names or other personal details are published."""
+    prac_schema = pa.schema([("id", pa.string())])
     spec_schema = pa.schema([("practitioner_id", pa.string()), ("nucc_code", pa.string())])
     prac_buf: list[dict[str, Any]] = []
     spec_buf: list[dict[str, Any]] = []
@@ -576,7 +476,7 @@ def _ingest_practitioner_specialties(con: duckdb.DuckDBPyConnection, path: Path,
         pid = str(rec.get("id") or "").strip()
         if not pid:
             continue
-        prac_buf.append({**dict.fromkeys(text, ""), "id": pid})
+        prac_buf.append({"id": pid})
         spec_buf.extend({"practitioner_id": pid, "nucc_code": code} for code in _qualification_nucc_codes(rec))
         count += 1
         if len(prac_buf) >= batch_size:
@@ -770,10 +670,6 @@ def run_transform(
 
         # Stream each required .ndjson.zst release file (supporting multi-file shards)
         # Immediately unlink downloaded remote .zst files after ingest to keep Cloud Run /tmp tmpfs tiny.
-        #
-        # A static site never publishes clinician names (the SPA reads rosters from the CMS API), so that mode
-        # keeps only clinician ids and specialties and exports just the tables the static builder reads.
-        static_mode = config.site_mode == "static"
         ingest_counts: dict[str, int] = {}
         scope = config.region_scope
         zip5_scope = scope.zip5s if scope is not None and scope.active else None
@@ -786,7 +682,7 @@ def run_transform(
             ("02-Location", _ingest_scoped_locations),
             ("04-HealthcareService", _ingest_healthcare_services),
             ("05-InsurancePlan", _ingest_insurance_plans),
-            ("06-Practitioner", _ingest_practitioner_specialties if static_mode else _ingest_practitioners),
+            ("06-Practitioner", _ingest_practitioner_specialties),
             ("07-PractitionerRole", _ingest_practitioner_roles),
             ("08-OrganizationAffiliation", _ingest_org_affiliations),
         ]
@@ -804,22 +700,21 @@ def run_transform(
             ingest_counts[key] = total_rows
             logger.info("Stream-ingested %s: %d projected rows", key, total_rows)
 
-        if static_mode:
-            # CMS puts a clinician's NUCC codes on Practitioner.qualification nearly always but on fewer than half
-            # of the roles, so use the clinician's own codes wherever the role lists none.
-            con.execute(
-                """
-                INSERT INTO raw_role_specialties (practitioner_id, location_fhir_id, nucc_code)
-                SELECT DISTINCT r.practitioner_id, r.location_fhir_id, ps.nucc_code
-                FROM raw_roles r
-                JOIN raw_prac_specialties ps ON ps.practitioner_id = r.practitioner_id
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM raw_role_specialties rs
-                    WHERE rs.practitioner_id = r.practitioner_id AND rs.location_fhir_id = r.location_fhir_id
-                );
-                DROP TABLE raw_prac_specialties;
-                """
-            )
+        # CMS puts a clinician's NUCC codes on Practitioner.qualification nearly always but on fewer than half
+        # of the roles, so use the clinician's own codes wherever the role lists none.
+        con.execute(
+            """
+            INSERT INTO raw_role_specialties (practitioner_id, location_fhir_id, nucc_code)
+            SELECT DISTINCT r.practitioner_id, r.location_fhir_id, ps.nucc_code
+            FROM raw_roles r
+            JOIN raw_prac_specialties ps ON ps.practitioner_id = r.practitioner_id
+            WHERE NOT EXISTS (
+                SELECT 1 FROM raw_role_specialties rs
+                WHERE rs.practitioner_id = r.practitioner_id AND rs.location_fhir_id = r.location_fhir_id
+            );
+            DROP TABLE raw_prac_specialties;
+            """
+        )
 
         # Incremental geocoding for locations lacking position coordinates
         geo_stats = geocode_missing_locations(
@@ -999,52 +894,23 @@ def run_transform(
 
         con.execute(
             """
-            CREATE TABLE practitioners AS
-            SELECT id, npi, name, credentials, gender, languages
-            FROM (
-                SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY name) AS rn
-                FROM raw_practitioners
-            )
-            WHERE rn = 1;
+            CREATE TABLE practitioners AS SELECT DISTINCT id FROM raw_practitioners;
             DROP TABLE raw_practitioners;
             """
         )
 
-        # Location <-> Practitioner with aggregated integer specialty IDs
+        # Location <-> Practitioner; not exported, but clinician counts and network roll-ups come from it
         con.execute(
             """
             CREATE TABLE location_practitioners AS
-            WITH role_agg AS (
-                SELECT
-                    l.id AS location_id,
-                    r.practitioner_id,
-                    MAX(r.accepting_new_patients) AS accepting_new_patients
-                FROM raw_roles r
-                JOIN valid_locations l ON l.fhir_id = r.location_fhir_id
-                JOIN practitioners p ON p.id = r.practitioner_id
-                GROUP BY l.id, r.practitioner_id
-            ),
-            spec_agg AS (
-                SELECT
-                    l.id AS location_id,
-                    rs.practitioner_id,
-                    STRING_AGG(CAST(s.id AS VARCHAR), ',' ORDER BY s.id) AS specialty_ids
-                FROM (
-                    SELECT DISTINCT location_fhir_id, practitioner_id, nucc_code
-                    FROM raw_role_specialties
-                ) rs
-                JOIN valid_locations l ON l.fhir_id = rs.location_fhir_id
-                JOIN specialties s ON s.nucc_code = rs.nucc_code
-                GROUP BY l.id, rs.practitioner_id
-            )
             SELECT
-                ra.location_id,
-                ra.practitioner_id,
-                COALESCE(sa.specialty_ids, '') AS specialty_ids,
-                ra.accepting_new_patients
-            FROM role_agg ra
-            LEFT JOIN spec_agg sa
-              ON sa.location_id = ra.location_id AND sa.practitioner_id = ra.practitioner_id;
+                l.id AS location_id,
+                r.practitioner_id,
+                MAX(r.accepting_new_patients) AS accepting_new_patients
+            FROM raw_roles r
+            JOIN valid_locations l ON l.fhir_id = r.location_fhir_id
+            JOIN practitioners p ON p.id = r.practitioner_id
+            GROUP BY l.id, r.practitioner_id;
             DROP TABLE raw_roles;
             """
         )
@@ -1159,12 +1025,10 @@ def run_transform(
         )
 
         if zip5_scope is not None:
-            # Region-scoped ingest: keep only reference rows reachable from in-scope locations, so the D1
-            # write volume scales with the region instead of the nation (7.6M practitioners, 2M orgs).
+            # Region-scoped ingest: keep only reference rows reachable from in-scope locations, so the site and
+            # its plan search cover the region instead of the nation.
             con.execute(
                 """
-                DELETE FROM practitioners
-                WHERE id NOT IN (SELECT DISTINCT practitioner_id FROM location_practitioners);
                 DELETE FROM organizations
                 WHERE id NOT IN (SELECT DISTINCT org_id FROM locations WHERE org_id IS NOT NULL);
                 DELETE FROM networks
@@ -1176,41 +1040,6 @@ def run_transform(
                 """
             )
 
-        if not static_mode:
-            # Pre-aggregated FTS5 source table (1 row per location; practitioner_names capped at 8,000 chars
-            # so no single hospital row can ever breach Cloudflare D1's hard 100 KB SQL statement limit).
-            con.execute(
-                """
-                CREATE TABLE name_fts_source AS
-                WITH prac_names AS (
-                    SELECT
-                        lp.location_id,
-                        LEFT(
-                            STRING_AGG(
-                                CASE WHEN p.credentials <> '' THEN p.name || ' ' || p.credentials ELSE p.name END,
-                                ' | '
-                                ORDER BY p.name
-                            ),
-                            8000
-                        ) AS practitioner_names
-                    FROM location_practitioners lp
-                    JOIN practitioners p ON p.id = lp.practitioner_id
-                    GROUP BY lp.location_id
-                )
-                SELECT
-                    l.id AS location_id,
-                    COALESCE(o.name, '') AS org_name,
-                    l.name AS location_name,
-                    COALESCE(pn.practitioner_names, '') AS practitioner_names,
-                    l.city,
-                    l.state,
-                    l.zip
-                FROM locations l
-                LEFT JOIN organizations o ON o.id = l.org_id
-                LEFT JOIN prac_names pn ON pn.location_id = l.id;
-                """
-            )
-
         loc_total_row = con.execute("SELECT COUNT(*) FROM locations").fetchone()
         if not loc_total_row or int(loc_total_row[0]) == 0:
             raise RuntimeError(
@@ -1219,7 +1048,7 @@ def run_transform(
 
         # Export all normalized tables to Parquet snapshot directory
         table_counts: dict[str, int] = {}
-        for tbl_name in STATIC_SNAPSHOT_TABLES if static_mode else SNAPSHOT_TABLES:
+        for tbl_name in SNAPSHOT_TABLES:
             out_parquet = snapshot_dir / f"{tbl_name}.parquet"
             con.execute(f"COPY {tbl_name} TO '{out_parquet.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD);")
             cnt = con.execute(f"SELECT COUNT(*) FROM {tbl_name}").fetchone()
@@ -1288,15 +1117,6 @@ def run_transform(
             json.dumps(plans_bundle, separators=(",", ":"), ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
-        # Also copy plans.json into built web/dist/data/ if dist already exists (for Cloud Run Pages deploy)
-        dist_plans = config.web_dist_dir / "data" / "plans.json"
-        if config.web_dist_dir.exists():
-            dist_plans.parent.mkdir(parents=True, exist_ok=True)
-            dist_plans.write_text(
-                json.dumps(plans_bundle, separators=(",", ":"), ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-
         logger.info("Transform complete. Table counts: %s", table_counts)
         return {
             "ingest_counts": ingest_counts,

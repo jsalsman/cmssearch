@@ -1,4 +1,4 @@
-"""Optional geographic scope for the ingest (e.g. one county), to fit small/free database tiers.
+"""Optional geographic scope for the ingest (e.g. one county), for a smaller local site.
 
 A scope is a set of 5-digit ZIP codes. It comes from either an explicit ZIP list (INGEST_ZIP5_FILTER /
 --zip5) or one or more county FIPS codes (INGEST_COUNTY_FIPS / --county-fips, e.g. 06085 for Santa Clara

@@ -15,7 +15,6 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-from ingest.storage import StateStore
 
 logger = logging.getLogger(__name__)
 
@@ -61,25 +60,6 @@ class ReleaseManifest:
         if isinstance(raw, ReleaseFile):  # backwards-compatible guard
             return [raw]
         return list(raw)
-
-    def to_state_dict(self) -> dict[str, Any]:
-        return {
-            "release_date": self.release_date,
-            "manifest_hash": self.manifest_hash,
-            "files": {
-                k: [
-                    {
-                        "name": f.name,
-                        "url": f.url,
-                        "checksum": f.checksum,
-                        "size_bytes": f.size_bytes,
-                    }
-                    for f in self.iter_files(k)
-                ]
-                for k in sorted(self.files.keys())
-            },
-        }
-
 
 def _safe_filename_from_url(url: str, fallback: str) -> str:
     parsed = urlparse(url)
@@ -340,18 +320,6 @@ def fetch_cms_manifest(downloads_url: str, manifest_url: str = "") -> ReleaseMan
         manifest = parse_manifest_json({"release_date": release_date, "files": entries}, str(resp.url))
         validate_manifest(manifest)
         return manifest
-
-
-def has_release_changed(manifest: ReleaseManifest, store: StateStore) -> bool:
-    """Return True if the manifest release_date or any file checksum differs from last successful run."""
-    previous = store.read_json("state/last_manifest.json")
-    if not previous:
-        return True
-    if previous.get("release_date") != manifest.release_date:
-        return True
-    if previous.get("manifest_hash") != manifest.manifest_hash:
-        return True
-    return False
 
 
 def download_release_file(rel_file: ReleaseFile, dest_dir: Path, max_retries: int = 4) -> Path:

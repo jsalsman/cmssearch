@@ -1,13 +1,11 @@
 /**
- * Reader for the database-free site: listings, filters and name search from static JSON files.
+ * Reader for the site's data: listings, filters and name search from static JSON files.
  * File formats are documented in ingest/static_site.py, which writes them; keep both in step.
  */
-import type { BboxQueryParams } from "../api";
-import type { BboxResponse, DensityPoint, LocationPin } from "../types";
+import type { BboxQueryParams, BboxResponse, DensityPoint, LocationPin } from "../types";
 
 export interface Listing extends LocationPin {
   fhir_id: string;
-  org_name: string;
   specialty_ids: number[];
   /** The name exactly as CMS lists it, which is what the name index holds. */
   listed_name: string;
@@ -49,7 +47,6 @@ interface IndexFile {
   format: number;
   v: string;
   release_date: string;
-  manifest_hash: string;
   count: number;
   tiles: string[];
   counts: number[];
@@ -159,16 +156,10 @@ export class StaticStore {
   private skipHttpCache = false;
   private indexReload: Promise<void> | null = null;
 
-  /** Resolves to null when this deployment has no static data (i.e. it is the D1-backed site). */
-  static async open(): Promise<StaticStore | null> {
+  static async open(): Promise<StaticStore> {
     const store = new StaticStore();
-    try {
-      await store.loadIndex();
-      return store;
-    } catch (err) {
-      if (err instanceof StaleDataError) return null;
-      throw err;
-    }
+    await store.loadIndex();
+    return store;
   }
 
   get releaseDate(): string {
@@ -441,7 +432,6 @@ export class StaticStore {
     const base = {
       limit: LIST_LIMIT,
       release_date: this.index.release_date,
-      manifest_hash: this.index.manifest_hash,
     };
     const candidates = [...upTo.keys()];
     const rows = candidates.reduce((sum, i) => sum + this.index.counts[i], 0);

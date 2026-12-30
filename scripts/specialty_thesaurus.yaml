@@ -2,7 +2,7 @@
 #
 # Structure:
 #   specialties: deterministic integer ID -> NUCC taxonomy code + canonical display name.
-#     Keep IDs immutable once assigned so D1 integer foreign keys remain stable across releases.
+#     Keep IDs immutable once assigned: shared links (?specialty_ids=) and the site's data files use them.
 #   concepts: patient-friendly layperson terms, abbreviations, and common conditions
 #     mapped many-to-many onto NUCC taxonomy codes.
 

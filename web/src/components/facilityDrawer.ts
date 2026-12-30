@@ -32,7 +32,7 @@ export class FacilityDrawer {
     });
   }
 
-  /** `near` is where the facility is, if known; the static site needs it to find a facility not yet loaded. */
+  /** `near` is where the facility is, if known; it is needed to find a facility whose tile is not loaded yet. */
   public async open(locationId: number, near: LatLon | null = null): Promise<void> {
     if (this.abortController) {
       this.abortController.abort();
@@ -88,8 +88,7 @@ export class FacilityDrawer {
   }
 
   private render(detail: LocationDetailResponse, signal: AbortSignal): void {
-    const { location, organization, specialties, networks, practitioners, practitioners_truncated } =
-      detail;
+    const { location, organization, specialties, networks } = detail;
 
     this.titleEl.textContent = location.name;
     this.orgEl.textContent =
@@ -201,24 +200,18 @@ export class FacilityDrawer {
     }
     this.bodyEl.appendChild(netSec);
 
-    // 4. Filterable Practitioners Roster (part of the response, or loaded live from the CMS API)
+    // 4. Filterable Practitioners Roster, loaded live from the CMS API
     const pracSec = document.createElement("div");
     pracSec.className = "drawer-section";
     this.bodyEl.appendChild(pracSec);
-    const fhirId = location.fhir_id;
-    if (this.directory.roster && fhirId && location.practitioner_count > 0) {
-      void this.loadLiveRoster(pracSec, fhirId, location.practitioner_count, signal);
+    if (location.fhir_id && location.practitioner_count > 0) {
+      void this.loadRoster(pracSec, location.fhir_id, location.practitioner_count, signal);
     } else {
-      this.renderRoster(
-        pracSec,
-        practitioners,
-        Math.max(location.practitioner_count, practitioners.length),
-        Boolean(practitioners_truncated),
-      );
+      this.renderRoster(pracSec, [], 0, false);
     }
   }
 
-  private async loadLiveRoster(
+  private async loadRoster(
     section: HTMLElement,
     fhirId: string,
     expected: number,
@@ -249,8 +242,8 @@ export class FacilityDrawer {
     const load = async (): Promise<void> => {
       status.textContent = "Loading clinicians from the CMS directory...";
       try {
-        const page = await directory.roster?.(fhirId, next, signal);
-        if (!page || signal.aborted) return;
+        const page = await directory.roster(fhirId, next, signal);
+        if (signal.aborted) return;
         for (const p of page.practitioners) {
           if (!loaded.has(p.id)) loaded.set(p.id, p);
         }
@@ -330,7 +323,7 @@ export class FacilityDrawer {
 
     filterInput.addEventListener("input", applyFilter);
     acceptCheck.addEventListener("change", applyFilter);
-    // A live roster can start with an empty page and fill in later, so the list is always there, just hidden
+    // The roster can start with an empty page and fill in later, so the list is always there, just hidden
     const show = (list: PractitionerSummary[], total: number, partial: boolean) => {
       practitioners = list;
       const empty = list.length === 0;
