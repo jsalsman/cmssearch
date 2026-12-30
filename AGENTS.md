@@ -34,6 +34,14 @@ High-signal architecture invariants, verified pitfalls, and fast verification co
   - Bound `radius_miles <= 100`, skip SQL distance `ORDER BY` when unbounded over wide viewports (`> 3°`), filter on exact unrounded Haversine distance *before* rounding and computing `truncated`, and re-verify with `wrangler d1 execute cmssearch --local --command "EXPLAIN QUERY PLAN ..."` after any SQL change.
 - **Keep `/api/location/:id` and `/api/search` bounded**: Always `LIMIT` practitioners and cap plans *per network* (`ROW_NUMBER() OVER (PARTITION BY network_id ...)`) with exact `total_plan_count` in `/api/location/:id` (large campuses can have 3,000+ clinicians / 10,000+ plan join rows), require `>= 3` chars for single-token FTS5 prefix queries in `/api/search`, fold diacritics (`NFD`) when matching `matched_practitioners`, and keep `functions/_middleware.ts` as the JSON `500` (`no-store`) error boundary.
 
+### Static Site Mode (`SITE_MODE=static`)
+- **Two ends of one format**: `ingest/static_site.py` writes the files and `web/src/static/store.ts` reads them. Change cell math, tokenizing or row layout in both, and bump `STATIC_FORMAT_VERSION` (and `SUPPORTED_FORMAT`) so an unchanged CMS release is redeployed.
+- **Never deploy it with Functions**: `functions/_middleware.ts` matches every path, so each static request would count against the free 100,000 requests/day. `deploy_static_pages()` runs wrangler from an empty directory to keep `functions/` and `wrangler.toml` out.
+- **Pages answers missing files with `index.html` and status 200**: check the content type, not just the status. The reader treats HTML, a different `v`, or a tile hash (`h`) mismatch as "redeployed underneath us" and reloads the index once.
+- **Pages Free limits**: 20,000 files per site, 25 MiB per file. The builder raises the tile cap to stay under the first and fails the run rather than exceed either.
+- **CMS specialties live on the clinician**: about 99% of Practitioners list NUCC codes in `qualification`, but only about 40% of located PractitionerRoles list any. Skip entries with an `issuer` (state licenses) unless nothing else is listed.
+- **CMS FHIR API**: `near` and unknown parameters are silently ignored, `name=a b` is not an AND (repeat `name=`), accents do not match, former names do match, and pages hold at most 100. Many Location names are only a street address or metro area (see `displayName()`).
+
 ### Ingest, Manifest & Geocoding
 - **directory.cms.gov is an Angular SPA**: `/downloads` HTML has no data links. The real manifest is `dataDownloadsManifestUrl` from `/assets/runtime-config.json` (currently `/downloads/manifest.json`), shaped `{"generated_at", "files": {"01-Organization.ndjson": {"compressed_bytes", ...}}}` with no URLs or checksums; each file is `<name>.zst` beside it. Both redirect to presigned S3 URLs that expire in 1 hour, so resolve file URLs against the requested CMS URL (never `resp.url`) so every download gets a fresh signature.
 - **HTML manifest discovery traps**: CMS HTML pages include `<link rel="manifest" href="/manifest.json">` (PWA manifest). Strip `<link rel="manifest">` before searching for data manifests, match longer resource names (`08-OrganizationAffiliation`, `07-PractitionerRole`) before shorter prefixes, keep `list[ReleaseFile]` per resource for sharded releases, and `html.unescape()` + strip query strings from presigned download URLs.
@@ -72,5 +80,6 @@ python3 -m pytest ingest/tests/test_pipeline.py -v
 | Change D1 schema or indexes | `migrations/0001_init.sql` (or new `0003_*.sql`), `ingest/transform.py`, `ingest/diff_and_sync.py` |
 | Modify API filtering / caching / error handling | `functions/api/*.ts`, `functions/_middleware.ts`, `functions/_lib/cache.ts`, `functions/_lib/geo.ts` |
 | Change map styling / clustering / drawer / a11y | `web/src/components/mapView.ts`, `web/src/components/facilityDrawer.ts`, `web/src/main.ts`, `web/src/style.css` |
+| Change the database-free site | `ingest/static_site.py`, `web/src/static/store.ts`, `web/src/static/cmsApi.ts`, `web/src/directory.ts` |
 | Update social preview card / favicons | `web/public/og-preview.png`, `web/public/favicon.svg`, `web/index.html` |
 | Update Cloud Build / Cloud Run Job image | `cloudbuild.yaml`, `ingest/Dockerfile`, `README.md` |

@@ -66,6 +66,15 @@ class StateStore:
             return
         (self.local_dir / rel_path).unlink(missing_ok=True)
 
+    def delete_directory(self, rel_prefix: str) -> None:
+        if not rel_prefix.strip("/"):
+            raise ValueError("Refusing to delete the whole state store")
+        if self.is_gcs:
+            for blob in self._bucket().list_blobs(prefix=self._blob_name(rel_prefix).rstrip("/") + "/"):
+                blob.delete()
+            return
+        shutil.rmtree(self.local_dir / rel_prefix, ignore_errors=True)
+
     def download_file(self, rel_path: str, dest_path: Path) -> bool:
         if not self.exists(rel_path):
             return False

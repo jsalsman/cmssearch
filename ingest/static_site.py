@@ -1,0 +1,394 @@
+"""Build a database-free site: the whole directory as static JSON files served by Cloudflare Pages.
+
+Layout inside the deployed site (all paths under /data):
+
+  static_index.json          tile list + row counts, release info, name-shard list; loaded once by the SPA
+  s/t/<z>-<x>-<y>.json       one quadtree tile of listings: {"h": tile hash, "r": [row, ...]}
+  s/n/<z>-<x>-<y>.json       insurance networks per listing, aligned with the rows of the same tile
+  s/sp/<specialty_id>.json   tiles holding a specialty and how many listings each has, so a search skips every
+                             other tile and a zoomed-out map can show counts without loading any
+  s/nt/<network_id>.json     same for an insurance network
+  s/q/<prefix>.json          name search postings: token -> delta-coded listing ordinals
+  s/networks.json            network ids addressed by position from s/n files
+
+A row is [id, fhir_id, name, address, city, state, zip, phone, lat, lon, org_name, flags,
+practitioner_count, [specialty_id, ...]] with flags bit 0 = individual, bit 1 = accepting new patients.
+Clinician rosters are not included; the SPA reads them from the public CMS FHIR API on click.
+
+web/src/static/store.ts is the reader; keep the cell math, tokenizer and formats in step with it.
+"""
+
+from __future__ import annotations
+
+import bisect
+import hashlib
+import json
+import logging
+import re
+import shutil
+import unicodedata
+from array import array
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pyarrow as pa
+
+logger = logging.getLogger(__name__)
+
+# Bump when the file formats change, so an unchanged CMS release is still rebuilt and redeployed.
+STATIC_FORMAT_VERSION = 1
+
+# Snapshot tables this builder reads (the only ones a static-mode transform exports).
+STATIC_SNAPSHOT_TABLES = [
+    "organizations",
+    "locations",
+    "specialties",
+    "location_specialties",
+    "insurance_plans",
+    "networks",
+    "plan_networks",
+    "location_networks",
+]
+
+MAX_ZOOM = 18
+DEFAULT_TILE_CAP = 2000
+# Cloudflare Pages Free: 20,000 files per site, 25 MiB per file. Leave room for the SPA itself.
+MAX_FILES = 19_000
+MAX_FILE_BYTES = 25 * 1024 * 1024
+# Tokens in more listings than this ("st", "medical") carry no posting list; the SPA checks them on rows.
+COMMON_TOKEN_DF = 25_000
+SHARD_SPLIT_BYTES = 600_000
+
+HEADERS_FILE = """/data/static_index.json
+  Cache-Control: no-cache
+/data/s/*
+  Cache-Control: public, max-age=604800
+"""
+
+_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+
+
+def tokenize(text: str) -> set[str]:
+    """Accent-folded lowercase ASCII tokens of two or more characters (mirrored by the SPA)."""
+    folded = unicodedata.normalize("NFD", text)
+    folded = "".join(ch for ch in folded if not unicodedata.combining(ch))
+    return set(_TOKEN_RE.findall(folded.lower()))
+
+
+def _spread(v: int) -> int:
+    out = 0
+    for bit in range(9):
+        out |= ((v >> bit) & 1) << (2 * bit)
+    return out
+
+
+_SPREAD9 = [_spread(i) for i in range(512)]
+
+
+def cell_code(lat: float, lon: float) -> int:
+    """Morton code of the point's MAX_ZOOM cell: x bits even, y bits odd."""
+    n = 1 << MAX_ZOOM
+    x = min(n - 1, max(0, int((lon + 180.0) / 360.0 * n)))
+    y = min(n - 1, max(0, int((lat + 90.0) / 180.0 * n)))
+    sx = _SPREAD9[x & 511] | (_SPREAD9[x >> 9] << 18)
+    sy = _SPREAD9[y & 511] | (_SPREAD9[y >> 9] << 18)
+    return sx | (sy << 1)
+
+
+def split_tiles(codes: list[int], cap: int) -> list[tuple[int, int, int, int, int]]:
+    """Split sorted Morton codes into quadtree leaves (z, x, y, lo, hi) of at most `cap` rows, in code order."""
+    leaves: list[tuple[int, int, int, int, int]] = []
+    stack = [(0, 0, 0, 0, 0, len(codes))]  # z, x, y, prefix, lo, hi
+    while stack:
+        z, x, y, prefix, lo, hi = stack.pop()
+        if hi <= lo:
+            continue
+        if hi - lo <= cap or z >= MAX_ZOOM:
+            leaves.append((z, x, y, lo, hi))
+            continue
+        shift = 2 * (MAX_ZOOM - z - 1)
+        children = []
+        start = lo
+        for quad in range(4):
+            child = (prefix << 2) | quad
+            end = bisect.bisect_left(codes, (child + 1) << shift, start, hi)
+            children.append((z + 1, (x << 1) | (quad & 1), (y << 1) | (quad >> 1), child, start, end))
+            start = end
+        stack.extend(reversed(children))
+    return leaves
+
+
+def _dumps(obj: Any) -> bytes:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _deltas(values: list[int]) -> list[int]:
+    return [v - (values[i - 1] if i else 0) for i, v in enumerate(values)]
+
+
+class _Writer:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.files = 0
+        self.bytes = 0
+        self._dirs: set[Path] = set()
+
+    def write(self, rel: str, obj: Any) -> int:
+        payload = _dumps(obj)
+        if len(payload) > MAX_FILE_BYTES:
+            raise RuntimeError(f"Static file {rel} is {len(payload)} bytes; Cloudflare Pages allows {MAX_FILE_BYTES}")
+        target = self.root / rel
+        if target.parent not in self._dirs:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            self._dirs.add(target.parent)
+        target.write_bytes(payload)
+        self.files += 1
+        self.bytes += len(payload)
+        return len(payload)
+
+
+def _grouped(cur: duckdb.DuckDBPyConnection) -> Iterator[tuple[int, list[tuple[Any, ...]]]]:
+    """Stream rows ordered by their first column as (key, rows) groups."""
+    key: int | None = None
+    group: list[tuple[Any, ...]] = []
+    while batch := cur.fetchmany(20_000):
+        for row in batch:
+            if row[0] != key:
+                if key is not None:
+                    yield key, group
+                key, group = row[0], []
+            group.append(row)
+    if key is not None:
+        yield key, group
+
+
+def _write_name_index(writer: _Writer, postings: dict[str, array], version: str) -> tuple[list[str], list[str]]:
+    """Write postings sharded by 2-char prefix, splitting oversized shards by 3 chars."""
+    by_prefix: dict[str, list[str]] = {}
+    for token in postings:
+        by_prefix.setdefault(token[:2], []).append(token)
+
+    shards: list[str] = []
+    split: list[str] = []
+
+    def encode(tokens: list[str]) -> dict[str, Any]:
+        return {
+            t: 0 if len(postings[t]) > COMMON_TOKEN_DF else _deltas(postings[t].tolist()) for t in sorted(tokens)
+        }
+
+    for prefix in sorted(by_prefix):
+        body = encode(by_prefix[prefix])
+        if len(_dumps(body)) <= SHARD_SPLIT_BYTES:
+            writer.write(f"s/q/{prefix}.json", {"v": version, "t": body})
+            shards.append(prefix)
+            continue
+        split.append(prefix)
+        sub: dict[str, dict[str, Any]] = {}
+        for token, plist in body.items():
+            sub.setdefault(token[:3], {})[token] = plist
+        for key in sorted(sub):
+            writer.write(f"s/q/{key}.json", {"v": version, "t": sub[key]})
+            shards.append(key)
+    return shards, split
+
+
+def build_static_data(
+    snapshot_dir: Path,
+    data_dir: Path,
+    release_date: str,
+    manifest_hash: str,
+    memory_limit: str = "6GB",
+    threads: int = 4,
+    temp_dir: Path | None = None,
+    tile_cap: int = DEFAULT_TILE_CAP,
+) -> dict[str, Any]:
+    """Write every static data file under `data_dir` (the deployed site's /data) from a Parquet snapshot."""
+    shutil.rmtree(data_dir / "s", ignore_errors=True)
+    version = hashlib.sha256(f"{manifest_hash}|{STATIC_FORMAT_VERSION}|{tile_cap}".encode()).hexdigest()[:12]
+    writer = _Writer(data_dir)
+
+    def src(table: str) -> str:
+        return f"read_parquet('{(snapshot_dir / f'{table}.parquet').as_posix()}')"
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(f"SET memory_limit = '{memory_limit}'; SET threads = {int(threads)};")
+        if temp_dir is not None:
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            con.execute(f"SET temp_directory = '{temp_dir.as_posix()}';")
+
+        # 1. Assign every location to a quadtree tile. Packing (cell, id) into one int sorts both at once.
+        packed: list[int] = []
+        cur = con.execute(f"SELECT id, lat, lon FROM {src('locations')}")
+        while batch := cur.fetchmany(100_000):
+            packed.extend((cell_code(lat, lon) << 52) | loc_id for loc_id, lat, lon in batch)
+        if not packed:
+            raise RuntimeError("Snapshot has no locations; refusing to publish an empty static site.")
+        packed.sort()
+        codes = [p >> 52 for p in packed]
+        id_mask = (1 << 52) - 1
+
+        network_ids = [int(r[0]) for r in con.execute(f"SELECT id FROM {src('networks')} ORDER BY id").fetchall()]
+        specialty_ids = [int(r[0]) for r in con.execute(f"SELECT id FROM {src('specialties')} ORDER BY id").fetchall()]
+
+        cap = tile_cap
+        while True:
+            leaves = split_tiles(codes, cap)
+            # 1,600 allows for name shards; the real total is checked again at the end.
+            if 2 * len(leaves) + len(network_ids) + len(specialty_ids) + 1_600 <= MAX_FILES:
+                break
+            cap = cap * 3 // 2
+            logger.info("Too many tiles (%d) for Cloudflare Pages; raising the tile cap to %d rows.", len(leaves), cap)
+
+        tile_col = array("i", bytes(4 * len(packed)))
+        for idx, (_z, _x, _y, lo, hi) in enumerate(leaves):
+            tile_col[lo:hi] = array("i", [idx]) * (hi - lo)
+        tiles_tbl = pa.table(
+            {
+                "id": pa.array((p & id_mask for p in packed), type=pa.int64(), size=len(packed)),
+                "tile": pa.array(tile_col, type=pa.int32()),
+            }
+        )
+        total = len(packed)
+        del packed, codes, tile_col
+        con.register("_tiles", tiles_tbl)
+        con.execute("CREATE TABLE loc_tile AS SELECT id, tile FROM _tiles")
+        con.unregister("_tiles")
+        del tiles_tbl
+
+        keys = [f"{z}-{x}-{y}" for z, x, y, _lo, _hi in leaves]
+        counts = [hi - lo for *_zxy, lo, hi in leaves]
+
+        # 2. Listing tiles, plus the name postings gathered while streaming them.
+        postings: dict[str, array] = {}
+        tile_hash: list[str] = [""] * len(leaves)
+        centers: list[float] = [0.0] * (2 * len(leaves))
+        cur = con.execute(
+            f"""
+            SELECT t.tile, l.id, l.fhir_id, l.name, l.address, l.city, l.state, l.zip, l.phone,
+                   ROUND(l.lat, 5), ROUND(l.lon, 5), COALESCE(o.name, ''),
+                   (CASE WHEN l.provider_type = 'individual' THEN 1 ELSE 0 END)
+                     + (CASE WHEN l.accepting_new_patients = 1 THEN 2 ELSE 0 END),
+                   l.practitioner_count, COALESCE(s.ids, [])
+            FROM {src('locations')} l
+            JOIN loc_tile t ON t.id = l.id
+            LEFT JOIN {src('organizations')} o ON o.id = l.org_id
+            LEFT JOIN (
+                SELECT location_id, LIST(specialty_id ORDER BY specialty_id) AS ids
+                FROM {src('location_specialties')} GROUP BY location_id
+            ) s ON s.location_id = l.id
+            ORDER BY t.tile, l.id
+            """
+        )
+        ordinal = 0
+        for tile, group in _grouped(cur):
+            rows = [list(r[1:]) for r in group]
+            digest = hashlib.sha256(b"".join(int(r[0]).to_bytes(8, "big") for r in rows)).hexdigest()[:8]
+            tile_hash[tile] = digest
+            writer.write(f"s/t/{keys[tile]}.json", {"h": digest, "r": rows})
+            centers[2 * tile] = round(sum(r[8] for r in rows) / len(rows), 3)
+            centers[2 * tile + 1] = round(sum(r[9] for r in rows) / len(rows), 3)
+            for r in rows:
+                for token in tokenize(f"{r[2]} {r[10]} {r[4]}"):
+                    plist = postings.get(token)
+                    if plist is None:
+                        postings[token] = plist = array("I")
+                    plist.append(ordinal)
+                ordinal += 1
+        if ordinal != total:
+            raise RuntimeError(f"Static tiles hold {ordinal} listings but the snapshot has {total}.")
+
+        shards, split = _write_name_index(writer, postings, version)
+        del postings
+
+        # 3. Networks per listing (same row order as the listing tile), deduplicated within the tile.
+        writer.write("s/networks.json", {"v": version, "ids": network_ids})
+        cur = con.execute(
+            f"""
+            WITH net AS (SELECT id, ROW_NUMBER() OVER (ORDER BY id) - 1 AS k FROM {src('networks')}),
+            agg AS (
+                SELECT ln.location_id, LIST(net.k ORDER BY net.k) AS ks
+                FROM {src('location_networks')} ln JOIN net ON net.id = ln.network_id
+                GROUP BY ln.location_id
+            )
+            SELECT t.tile, COALESCE(agg.ks, []) FROM loc_tile t LEFT JOIN agg ON agg.location_id = t.id
+            ORDER BY t.tile, t.id
+            """
+        )
+        for tile, group in _grouped(cur):
+            sets: dict[tuple[int, ...], int] = {}
+            row_set = [sets.setdefault(tuple(r[1]), len(sets)) for r in group]
+            writer.write(
+                f"s/n/{keys[tile]}.json", {"h": tile_hash[tile], "s": [list(s) for s in sets], "i": row_set}
+            )
+
+        # 4. Which tiles contain each specialty / network. Every id gets a file, so "none" is explicit.
+        for folder, table, column, all_ids in (
+            ("sp", "location_specialties", "specialty_id", specialty_ids),
+            ("nt", "location_networks", "network_id", network_ids),
+        ):
+            pending = set(all_ids)
+            cur = con.execute(
+                f"""
+                SELECT x.{column}, t.tile, COUNT(DISTINCT x.location_id)
+                FROM {src(table)} x JOIN loc_tile t ON t.id = x.location_id GROUP BY 1, 2 ORDER BY 1, 2
+                """
+            )
+            for ref_id, group in _grouped(cur):
+                writer.write(
+                    f"s/{folder}/{ref_id}.json",
+                    {"v": version, "t": _deltas([int(r[1]) for r in group]), "n": [int(r[2]) for r in group]},
+                )
+                pending.discard(int(ref_id))
+            for ref_id in sorted(pending):
+                writer.write(f"s/{folder}/{ref_id}.json", {"v": version, "t": [], "n": []})
+    finally:
+        con.close()
+
+    writer.write(
+        "static_index.json",
+        {
+            "format": STATIC_FORMAT_VERSION,
+            "v": version,
+            "release_date": release_date,
+            "manifest_hash": manifest_hash,
+            "count": total,
+            "tiles": keys,
+            "counts": counts,
+            "centers": centers,
+            "name_shards": shards,
+            "name_split": split,
+        },
+    )
+    if writer.files > MAX_FILES:
+        raise RuntimeError(f"Static site has {writer.files} data files; Cloudflare Pages Free allows 20,000 in all.")
+    summary = {
+        "locations": total,
+        "tiles": len(leaves),
+        "tile_cap": cap,
+        "max_tile_rows": max(counts),
+        "name_shards": len(shards),
+        "files": writer.files,
+        "raw_mb": round(writer.bytes / 1e6, 1),
+    }
+    logger.info("Static site data built: %s", summary)
+    return summary
+
+
+def build_static_dist(web_dist_dir: Path, plans_json: Path, out_dir: Path, **build_kwargs: Any) -> dict[str, Any]:
+    """Assemble the complete deployable site: the built SPA, plans.json, static data and cache headers."""
+    if not (web_dist_dir / "index.html").exists():
+        raise FileNotFoundError(
+            f"Built SPA not found at {web_dist_dir}. Build the frontend (`npm run build:web`) first."
+        )
+    shutil.rmtree(out_dir, ignore_errors=True)
+    shutil.copytree(web_dist_dir, out_dir, ignore=shutil.ignore_patterns("release_meta.json"))
+    data_dir = out_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if plans_json.exists():
+        shutil.copy2(plans_json, data_dir / "plans.json")
+    summary = build_static_data(data_dir=data_dir, **build_kwargs)
+    (out_dir / "_headers").write_text(HEADERS_FILE, encoding="utf-8")
+    return summary

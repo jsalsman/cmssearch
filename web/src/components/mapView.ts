@@ -1,6 +1,6 @@
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import type { LocationPin } from "../types";
+import type { DensityPoint, LocationPin } from "../types";
 
 export const OPENFREEMAP_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
 
@@ -27,6 +27,16 @@ const CLUSTER_COUNT_LAYER = "facility-cluster-count";
 const POINT_LAYER = "facility-points";
 const SELECTED_RING_LAYER = "facility-selected-ring";
 
+/** Features that stand for several facilities: MapLibre clusters, or per-tile totals in wide views. */
+const IS_GROUP: maplibregl.ExpressionSpecification = ["any", ["has", "point_count"], ["has", "density"]];
+const GROUP_SIZE: maplibregl.ExpressionSpecification = [
+  "coalesce",
+  ["get", "total"],
+  ["get", "density"],
+  ["get", "point_count"],
+  1,
+];
+
 function wrapLon(lon: number): number {
   let wrapped = ((lon + 180) % 360 + 360) % 360 - 180;
   // Preserve +180 when lon is an exact positive multiple of 180 (e.g. +180)
@@ -38,7 +48,7 @@ export class MapView {
   public map: maplibregl.Map;
   private ready = false;
   private initialSettledEmitted = false;
-  private pendingPins: LocationPin[] | null = null;
+  private pendingPins: { pins: LocationPin[]; density?: DensityPoint[] } | null = null;
   private selectedId: number | null = null;
   private hoverPopup: maplibregl.Popup;
   private pickerPopup: maplibregl.Popup | null = null;
@@ -81,7 +91,7 @@ export class MapView {
       this.setupLayers();
       this.ready = true;
       if (this.pendingPins) {
-        this.setPins(this.pendingPins);
+        this.setPins(this.pendingPins.pins, this.pendingPins.density);
         this.pendingPins = null;
       }
       this.initialSettledEmitted = true;
@@ -128,17 +138,18 @@ export class MapView {
       cluster: true,
       clusterMaxZoom: 13,
       clusterRadius: 48,
+      clusterProperties: { total: ["+", ["coalesce", ["get", "density"], 1]] },
     });
 
     this.map.addLayer({
       id: CLUSTER_LAYER,
       type: "circle",
       source: SOURCE_ID,
-      filter: ["has", "point_count"],
+      filter: IS_GROUP,
       paint: {
         "circle-color": [
           "step",
-          ["get", "point_count"],
+          GROUP_SIZE,
           "#0f766e",
           10,
           "#0d5d5d",
@@ -147,12 +158,14 @@ export class MapView {
         ],
         "circle-radius": [
           "step",
-          ["get", "point_count"],
+          GROUP_SIZE,
           18,
           10,
           23,
           40,
           29,
+          10_000,
+          34,
         ],
         "circle-stroke-width": 2.5,
         "circle-stroke-color": "#ffffff",
@@ -163,9 +176,16 @@ export class MapView {
       id: CLUSTER_COUNT_LAYER,
       type: "symbol",
       source: SOURCE_ID,
-      filter: ["has", "point_count"],
+      filter: IS_GROUP,
       layout: {
-        "text-field": ["get", "point_count_abbreviated"],
+        "text-field": [
+          "case",
+          [">=", GROUP_SIZE, 999_500],
+          ["concat", ["to-string", ["/", ["round", ["/", GROUP_SIZE, 100_000]], 10]], "M"],
+          [">=", GROUP_SIZE, 1000],
+          ["concat", ["to-string", ["round", ["/", GROUP_SIZE, 1000]]], "k"],
+          ["to-string", GROUP_SIZE],
+        ],
         "text-size": 12,
         "text-font": ["Noto Sans Bold"],
       },
@@ -191,7 +211,7 @@ export class MapView {
       id: POINT_LAYER,
       type: "circle",
       source: SOURCE_ID,
-      filter: ["!", ["has", "point_count"]],
+      filter: ["!", IS_GROUP],
       paint: {
         "circle-color": [
           "match",
@@ -220,10 +240,13 @@ export class MapView {
       if (!feature || feature.geometry.type !== "Point") return;
       const clusterId = Number(feature.properties?.cluster_id);
       const source = this.map.getSource(SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
-      if (!source || !Number.isFinite(clusterId)) return;
+      if (!source) return;
 
       try {
-        const zoom = await source.getClusterExpansionZoom(clusterId);
+        // A lone per-tile total is not a cluster and has no expansion zoom; step in until listings load
+        const zoom = Number.isFinite(clusterId)
+          ? await source.getClusterExpansionZoom(clusterId)
+          : this.map.getZoom() + 2;
         const [lon, lat] = feature.geometry.coordinates;
         this.map.easeTo(
           {
@@ -250,7 +273,7 @@ export class MapView {
         if (!Number.isFinite(id) || id <= 0 || unique.has(id)) continue;
         unique.set(id, {
           name: String(f.properties?.name ?? ""),
-          spec: String(f.properties?.primary_specialty ?? ""),
+          spec: [f.properties?.org_name, f.properties?.primary_specialty].filter(Boolean).join(" · "),
           coords: [f.geometry.coordinates[0], f.geometry.coordinates[1]],
         });
       }
@@ -330,6 +353,7 @@ export class MapView {
       const spec = String(props.primary_specialty ?? "");
       const extraCount = (e.features?.length ?? 1) - 1;
       const subtitle = [
+        String(props.org_name ?? ""),
         spec,
         pracCount > 0 ? `${pracCount} clinician${pracCount === 1 ? "" : "s"}` : "",
         extraCount > 0 ? `+${extraCount} co-located` : "",
@@ -395,13 +419,26 @@ export class MapView {
     this.callbacks.onViewportSettled(this.getBounds(), this.getCenter(), options);
   }
 
-  public setPins(pins: LocationPin[]): void {
+  /** Show individual facilities, or (when given) per-area totals in their place. */
+  public setPins(pins: LocationPin[], density?: DensityPoint[]): void {
     if (!this.ready) {
-      this.pendingPins = pins;
+      this.pendingPins = { pins, density };
       return;
     }
     const source = this.map.getSource(SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
     if (!source) return;
+
+    if (density) {
+      source.setData({
+        type: "FeatureCollection",
+        features: density.map((d) => ({
+          type: "Feature",
+          geometry: { type: "Point", coordinates: [d.lon, d.lat] },
+          properties: { density: d.count },
+        })),
+      });
+      return;
+    }
 
     source.setData({
       type: "FeatureCollection",
@@ -414,6 +451,7 @@ export class MapView {
         properties: {
           id: pin.id,
           name: pin.name,
+          org_name: pin.org_name && pin.org_name !== pin.name ? pin.org_name : "",
           provider_type: pin.provider_type,
           practitioner_count: pin.practitioner_count,
           primary_specialty: pin.primary_specialty,

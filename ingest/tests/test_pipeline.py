@@ -6,6 +6,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from ingest.config import REPO_ROOT
 from ingest.main import parse_args, run_pipeline
 from scripts.build_thesaurus import build_thesaurus
@@ -1085,3 +1087,156 @@ def test_pieced_load_retries_failed_first_pages_deploy(tmp_path: Path, monkeypat
     assert run_pipeline(args) == 0  # piece 2: no redeploy
     assert run_pipeline(args) == 0  # piece 3: final deploy
     assert len(deploys) == 2 and not pending_path.exists()
+
+
+def _undelta(deltas: list[int]) -> list[int]:
+    out, acc = [], 0
+    for d in deltas:
+        acc += d
+        out.append(acc)
+    return out
+
+
+def test_static_site_files_match_snapshot(tmp_path: Path, monkeypatch) -> None:
+    """Static mode publishes every listing without touching D1, and each index file agrees with the tiles."""
+    import duckdb
+
+    import ingest.main as main_mod
+    from ingest.static_site import build_static_data, tokenize
+
+    state_dir, work_dir, dist = tmp_path / "state", tmp_path / "work", tmp_path / "dist"
+    (dist / "data").mkdir(parents=True)
+    (dist / "index.html").write_text("<html></html>")
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(state_dir))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(work_dir))
+    monkeypatch.setattr(main_mod.IngestConfig, "web_dist_dir", dist)
+    monkeypatch.setattr(main_mod.IngestConfig, "plans_web_out", tmp_path / "plans.json")
+
+    def no_d1(*_a, **_kw):
+        raise AssertionError("static mode must not use D1")
+
+    monkeypatch.setattr(main_mod, "apply_diff_to_d1", no_d1)
+    monkeypatch.setattr(main_mod, "resolve_or_create_d1_database", no_d1)
+
+    deploys: list[Path] = []
+
+    def flaky_deploy(config, manifest, dist_dir):
+        deploys.append(dist_dir)
+        if len(deploys) == 1:
+            raise RuntimeError("simulated deploy failure")
+        return {"skipped": False}
+
+    monkeypatch.setattr(main_mod, "deploy_static_pages", flaky_deploy)
+    transforms: list[int] = []
+    real_transform = main_mod.run_transform
+    monkeypatch.setattr(main_mod, "run_transform", lambda **kw: transforms.append(1) or real_transform(**kw))
+
+    args = parse_args(["--sample", "--site-mode", "static"])
+    with pytest.raises(RuntimeError, match="simulated deploy failure"):
+        run_pipeline(args)
+    assert run_pipeline(args) == 0  # rebuilt and deployed from the stored snapshot
+    assert run_pipeline(args) == 0  # already deployed: nothing to do
+    assert len(transforms) == 1 and len(deploys) == 2
+
+    state = json.loads((state_dir / "state" / "static_site.json").read_text())
+    snapshot = state_dir / state["snapshot_prefix"]
+    assert not (snapshot / "practitioners.parquet").exists()  # no clinician names are stored or published
+
+    site = deploys[-1]
+    assert (site / "index.html").exists() and (site / "data" / "plans.json").exists()
+    assert "/data/s/*" in (site / "_headers").read_text()
+
+    # Small tiles exercise the quadtree; every file must agree with the snapshot
+    data = tmp_path / "data"
+    build_static_data(snapshot, data, "2026-12-02", "h", tile_cap=5)
+    index = json.loads((data / "static_index.json").read_text())
+    assert len(index["tiles"]) > 3 and max(index["counts"]) <= 5
+    con = duckdb.connect()
+
+    def rows(sql: str) -> list[tuple]:
+        return con.execute(sql.replace("@", f"{snapshot.as_posix()}/")).fetchall()
+
+    want_specs: dict[int, set[int]] = {}
+    for loc, spec in rows("SELECT location_id, specialty_id FROM '@location_specialties.parquet'"):
+        want_specs.setdefault(loc, set()).add(spec)
+    want_nets: dict[int, set[int]] = {}
+    for loc, net in rows("SELECT location_id, network_id FROM '@location_networks.parquet'"):
+        want_nets.setdefault(loc, set()).add(net)
+    want_ids = {r[0] for r in rows("SELECT id FROM '@locations.parquet'")}
+    net_ids = json.loads((data / "s/networks.json").read_text())["ids"]
+
+    listings: list[list] = []
+    tile_of: list[int] = []
+    for i, key in enumerate(index["tiles"]):
+        tile = json.loads((data / f"s/t/{key}.json").read_text())
+        nets = json.loads((data / f"s/n/{key}.json").read_text())
+        assert tile["h"] == nets["h"] and len(tile["r"]) == index["counts"][i] == len(nets["i"])
+        z, x, y = map(int, key.split("-"))
+        for row, set_idx in zip(tile["r"], nets["i"], strict=True):
+            lat, lon = row[8], row[9]
+            assert x / 2**z * 360 - 180 - 1e-4 <= lon <= (x + 1) / 2**z * 360 - 180 + 1e-4
+            assert y / 2**z * 180 - 90 - 1e-4 <= lat <= (y + 1) / 2**z * 180 - 90 + 1e-4
+            assert set(row[13]) == want_specs.get(row[0], set())
+            assert {net_ids[k] for k in nets["s"][set_idx]} == want_nets.get(row[0], set())
+            listings.append(row)
+            tile_of.append(i)
+    assert {r[0] for r in listings} == want_ids and len(listings) == len(want_ids) == index["count"]
+
+    # Specialty counts per tile, and name postings pointing at the right listings
+    for spec in {s for specs in want_specs.values() for s in specs}:
+        body = json.loads((data / f"s/sp/{spec}.json").read_text())
+        got = dict(zip(_undelta(body["t"]), body["n"], strict=True))
+        want: dict[int, int] = {}
+        for row, tile_idx in zip(listings, tile_of, strict=True):
+            if spec in row[13]:
+                want[tile_idx] = want.get(tile_idx, 0) + 1
+        assert got == want
+    for token in tokenize(f"{listings[0][2]} {listings[0][10]}"):
+        shard = token[:3] if token[:2] in index["name_split"] else token[:2]
+        postings = json.loads((data / f"s/q/{shard}.json").read_text())["t"][token]
+        expected = [i for i, r in enumerate(listings) if token in tokenize(f"{r[2]} {r[10]} {r[4]}")]
+        assert _undelta(postings) == expected
+
+
+def test_static_mode_uses_practitioner_qualification_specialties() -> None:
+    from ingest.static_site import tokenize
+    from ingest.transform import _qualification_nucc_codes
+
+    nucc = "http://nucc.org/provider-taxonomy"
+
+    def qual(code: str, system: str = nucc, licensed: bool = False) -> dict:
+        q: dict = {"code": {"coding": [{"system": system, "code": code}]}}
+        return {**q, "issuer": {"reference": "Organization/State-CA"}} if licensed else q
+
+    # State-license entries can carry unrelated codes, so they only count when nothing else is listed
+    assert _qualification_nucc_codes(
+        {"qualification": [qual("207R00000X"), qual("225100000X", licensed=True), qual("MD", system="v2-0360")]}
+    ) == ["207R00000X"]
+    assert _qualification_nucc_codes({"qualification": [qual("225100000X", licensed=True)]}) == ["225100000X"]
+    assert _qualification_nucc_codes({}) == []
+    assert tokenize("Clínica São José, St. #5") == {"clinica", "sao", "jose", "st"}
+
+
+def test_static_deploy_runs_without_functions_or_wrangler_config(tmp_path: Path, monkeypatch) -> None:
+    """wrangler must not see functions/ or wrangler.toml, or every static request would count as a Functions call."""
+    import subprocess
+
+    from ingest import pages_deploy
+    from ingest.config import IngestConfig
+    from ingest.sample_data import generate_sample_release
+
+    calls: list[tuple[list[str], Path]] = []
+
+    def fake_run(cmd, cwd, **_kw):
+        calls.append((cmd, Path(cwd)))
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(pages_deploy.subprocess, "run", fake_run)
+    monkeypatch.setattr(pages_deploy.shutil, "which", lambda _name: "/usr/bin/wrangler")
+    monkeypatch.setattr(pages_deploy, "ensure_pages_project_and_d1_binding", lambda _c: None)
+    config = IngestConfig(cloudflare_account_id="a", cloudflare_api_token="t", work_dir=tmp_path / "work")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    pages_deploy.deploy_static_pages(config, generate_sample_release(tmp_path / "s"), dist)
+    (cmd, cwd), = calls
+    assert cmd[cmd.index("deploy") + 1] == str(dist) and list(cwd.iterdir()) == []

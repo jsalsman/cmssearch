@@ -142,24 +142,7 @@ def prepare_pages_bundle(config: IngestConfig, manifest: ReleaseManifest) -> Pat
     return dist_dir
 
 
-def deploy_cloudflare_pages(config: IngestConfig, manifest: ReleaseManifest) -> dict[str, Any]:
-    """Deploy the updated static site + Pages Functions to Cloudflare Pages using wrangler pages deploy.
-
-    Requires only CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN (project defaults to 'cmssearch').
-    """
-    if config.skip_pages_deploy:
-        logger.info("Skipping Cloudflare Pages deployment (--skip-pages-deploy).")
-        return {"skipped": True}
-
-    if not (config.cloudflare_account_id and config.cloudflare_api_token):
-        raise ValueError(
-            "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required to deploy to Cloudflare Pages "
-            "(or pass --skip-pages-deploy)."
-        )
-
-    ensure_pages_project_and_d1_binding(config)
-    dist_dir = prepare_pages_bundle(config, manifest)
-
+def _run_wrangler_deploy(config: IngestConfig, manifest: ReleaseManifest, dist_dir: Path, cwd: Path) -> dict[str, Any]:
     wrangler_bin = shutil.which("wrangler") or shutil.which("npx")
     if not wrangler_bin:
         raise RuntimeError("Neither `wrangler` nor `npx` found in PATH for Cloudflare Pages deploy.")
@@ -180,14 +163,7 @@ def deploy_cloudflare_pages(config: IngestConfig, manifest: ReleaseManifest) -> 
     env = os.environ.copy()
     env["CLOUDFLARE_ACCOUNT_ID"] = config.cloudflare_account_id
     env["CLOUDFLARE_API_TOKEN"] = config.cloudflare_api_token
-
-    logger.info(
-        "Deploying refreshed static bundle + Pages Functions to Cloudflare Pages project '%s' (branch=%s)...",
-        config.cloudflare_pages_project_name,
-        config.pages_branch,
-    )
-    with _temporary_wrangler_toml(config):
-        result = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+    result = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True, check=False)
 
     if result.returncode != 0:
         raise RuntimeError(
@@ -202,3 +178,56 @@ def deploy_cloudflare_pages(config: IngestConfig, manifest: ReleaseManifest) -> 
         "branch": config.pages_branch,
         "stdout": result.stdout.strip(),
     }
+
+
+def _require_cloudflare_credentials(config: IngestConfig) -> None:
+    if not (config.cloudflare_account_id and config.cloudflare_api_token):
+        raise ValueError(
+            "CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN are required to deploy to Cloudflare Pages "
+            "(or pass --skip-pages-deploy)."
+        )
+
+
+def deploy_static_pages(config: IngestConfig, manifest: ReleaseManifest, dist_dir: Path) -> dict[str, Any]:
+    """Deploy a prebuilt static site WITHOUT Pages Functions or a D1 binding.
+
+    wrangler picks up functions/ and wrangler.toml from its working directory, so it runs from an empty one.
+    functions/_middleware.ts would otherwise run on every request, static files included, and count each one
+    against the Workers Free limit of 100,000 requests/day; pure static requests are free and unlimited.
+    """
+    if config.skip_pages_deploy:
+        logger.info("Skipping Cloudflare Pages deployment (--skip-pages-deploy); static site is at %s", dist_dir)
+        return {"skipped": True}
+    _require_cloudflare_credentials(config)
+    ensure_pages_project_and_d1_binding(config)
+    logger.info(
+        "Deploying static site (no Functions, no database) to Cloudflare Pages project '%s' (branch=%s)...",
+        config.cloudflare_pages_project_name,
+        config.pages_branch,
+    )
+    cwd = config.work_dir / "static_deploy_cwd"
+    shutil.rmtree(cwd, ignore_errors=True)
+    cwd.mkdir(parents=True)
+    return _run_wrangler_deploy(config, manifest, dist_dir.resolve(), cwd)
+
+
+def deploy_cloudflare_pages(config: IngestConfig, manifest: ReleaseManifest) -> dict[str, Any]:
+    """Deploy the updated static site + Pages Functions to Cloudflare Pages using wrangler pages deploy.
+
+    Requires only CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN (project defaults to 'cmssearch').
+    """
+    if config.skip_pages_deploy:
+        logger.info("Skipping Cloudflare Pages deployment (--skip-pages-deploy).")
+        return {"skipped": True}
+
+    _require_cloudflare_credentials(config)
+    ensure_pages_project_and_d1_binding(config)
+    dist_dir = prepare_pages_bundle(config, manifest)
+
+    logger.info(
+        "Deploying refreshed static bundle + Pages Functions to Cloudflare Pages project '%s' (branch=%s)...",
+        config.cloudflare_pages_project_name,
+        config.pages_branch,
+    )
+    with _temporary_wrangler_toml(config):
+        return _run_wrangler_deploy(config, manifest, dist_dir, REPO_ROOT)

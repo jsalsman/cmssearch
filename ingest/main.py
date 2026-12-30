@@ -5,6 +5,9 @@ Run modes:
   Production (Google Cloud Run Job — requires ONLY CLOUDFLARE_ACCOUNT_ID & CLOUDFLARE_API_TOKEN):
     python3 -m ingest.main
 
+  Static site, no database (SITE_MODE=static or --site-mode static):
+    python3 -m ingest.main --site-mode static
+
   Local sample test (seeds local Wrangler D1 + generates web/public/data/plans.json):
     python3 -m ingest.main --sample --skip-pages-deploy --local-d1
 """
@@ -32,10 +35,11 @@ from ingest.diff_and_sync import (
     resolve_or_create_d1_database,
 )
 from ingest.manifest import ReleaseManifest, fetch_cms_manifest, has_release_changed, validate_manifest
-from ingest.pages_deploy import deploy_cloudflare_pages
+from ingest.pages_deploy import deploy_cloudflare_pages, deploy_static_pages
 from ingest.pieces import build_piece_snapshot, piece_manifest_hash
 from ingest.region import resolve_region_scope
 from ingest.sample_data import generate_sample_release
+from ingest.static_site import STATIC_FORMAT_VERSION, build_static_dist
 from ingest.storage import auto_detect_state_store
 from ingest.transform import run_transform
 
@@ -56,9 +60,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Generate and ingest a local FHIR US NDH sample release instead of downloading 2.9 GB from CMS.",
     )
     parser.add_argument(
+        "--site-mode",
+        choices=["d1", "static"],
+        default=None,
+        help="d1 = Cloudflare D1 + Pages Functions (default); static = publish the directory as static files with "
+        "no database. Overrides SITE_MODE.",
+    )
+    parser.add_argument(
         "--skip-pages-deploy",
         action="store_true",
-        help="Skip publishing the updated static site to Cloudflare Pages after D1 sync.",
+        help="Skip publishing the updated site to Cloudflare Pages.",
     )
     parser.add_argument(
         "--local-d1",
@@ -181,6 +192,112 @@ def _run_pending_piece(pending: dict[str, Any], full_dir: Path, config: IngestCo
     return 0
 
 
+STATIC_STATE_PATH = "state/static_site.json"
+
+
+def _load_manifest(args: argparse.Namespace, config: IngestConfig) -> ReleaseManifest:
+    """Discover (or generate, in sample mode) and validate the release; fold any region scope into its hash."""
+    if config.sample_mode:
+        sample_dir = config.work_dir / "sample_ndjson"
+        logger.info("Running in --sample mode (release_date=%s)...", args.release_date)
+        manifest = generate_sample_release(sample_dir, release_date=args.release_date)
+    else:
+        logger.info("Checking CMS NPD manifest at %s...", config.cms_manifest_url or config.cms_downloads_url)
+        manifest = fetch_cms_manifest(
+            downloads_url=config.cms_downloads_url,
+            manifest_url=config.cms_manifest_url,
+        )
+    validate_manifest(manifest)
+    if config.region_scope.active:
+        # A different scope is a different dataset: fold it into the hash so D1/Pages/snapshots re-sync.
+        manifest.manifest_hash = hashlib.sha256(
+            f"{manifest.manifest_hash}|{config.region_scope.scope_key()}".encode("utf-8")
+        ).hexdigest()
+
+    logger.info(
+        "Manifest release_date=%s hash=%s resources=%d",
+        manifest.release_date,
+        manifest.manifest_hash[:12],
+        len(manifest.files),
+    )
+    return manifest
+
+
+def _run_static_pipeline(args: argparse.Namespace, config: IngestConfig, store: Any) -> int:
+    """Publish the whole directory as static files; never reads or writes D1.
+
+    state/static_site.json records the stored snapshot separately from the deployed release, so a failed
+    build or deploy is retried from the snapshot instead of downloading and geocoding again.
+    """
+    logger.info("Site mode: static (no database).")
+    manifest = _load_manifest(args, config)
+    state = store.read_json(STATIC_STATE_PATH) or {}
+    # The branch is part of the key, so a release previewed on another branch still deploys to production.
+    release_key = f"{manifest.manifest_hash}|format={STATIC_FORMAT_VERSION}|branch={config.pages_branch}"
+    if not config.force and state.get("deployed_key") == release_key:
+        logger.info(
+            "Static site for CMS NPD release %s (%s) is already deployed; exiting with status 0.",
+            manifest.release_date,
+            manifest.manifest_hash[:12],
+        )
+        return 0
+
+    prefix = f"static_snapshots/{manifest.manifest_hash}"
+    old_prefix = str(state.get("snapshot_prefix") or "")
+    snapshot_dir = config.work_dir / "new_snapshot"
+    shutil.rmtree(snapshot_dir, ignore_errors=True)
+    transform_summary: dict[str, Any] = {"resumed_skip": True}
+    resumed = False
+    if not config.force and old_prefix == prefix:
+        files = store.download_directory(prefix, snapshot_dir)
+        resumed = any(p.suffix == ".parquet" for p in files) and store.download_file(
+            f"{prefix}/plans.json", config.plans_web_out
+        )
+    if resumed:
+        logger.info("Rebuilding the static site from stored snapshot %s.", prefix)
+    else:
+        shutil.rmtree(snapshot_dir, ignore_errors=True)
+        transform_summary = run_transform(manifest=manifest, config=config, store=store, snapshot_dir=snapshot_dir)
+        store.upload_directory(snapshot_dir, prefix)
+        store.upload_file(config.plans_web_out, f"{prefix}/plans.json")
+        state["snapshot_prefix"] = prefix
+        store.write_json(STATIC_STATE_PATH, state)
+        if old_prefix.startswith("static_snapshots/") and old_prefix != prefix:
+            store.delete_directory(old_prefix)
+
+    dist_dir = config.work_dir / "static_dist"
+    build_summary = build_static_dist(
+        config.web_dist_dir,
+        config.plans_web_out,
+        dist_dir,
+        snapshot_dir=snapshot_dir,
+        release_date=manifest.release_date,
+        manifest_hash=manifest.manifest_hash,
+        memory_limit=config.duckdb_memory_limit,
+        threads=config.duckdb_threads,
+        temp_dir=config.work_dir / "duckdb_static_tmp",
+    )
+    pages_summary = deploy_static_pages(config=config, manifest=manifest, dist_dir=dist_dir)
+    if not pages_summary.get("skipped", False):
+        state["deployed_key"] = release_key
+        state["release_date"] = manifest.release_date
+        store.write_json(STATIC_STATE_PATH, state)
+    logger.info(
+        "Static site run succeeded:\n%s",
+        json.dumps(
+            {
+                "release_date": manifest.release_date,
+                "manifest_hash": manifest.manifest_hash,
+                "transform": transform_summary,
+                "static_site": build_summary,
+                "pages_deploy": pages_summary,
+            },
+            indent=2,
+        ),
+    )
+    return 0
+
+
 def run_pipeline(args: argparse.Namespace) -> int:
     config = IngestConfig.from_env()
     config.sample_mode = bool(args.sample)
@@ -188,6 +305,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
     config.local_d1 = bool(args.local_d1 or args.local_d1_sqlite is not None)
     config.local_d1_sqlite_path = args.local_d1_sqlite
     config.force = bool(args.force)
+    if args.site_mode is not None:
+        config.site_mode = args.site_mode
+    if config.site_mode not in ("d1", "static"):
+        raise ValueError(f"SITE_MODE must be 'd1' or 'static', not {config.site_mode!r}")
     if args.county_fips is not None:
         config.region_county_fips = args.county_fips.strip()
     if args.zip5 is not None:
@@ -202,6 +323,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
         local_dir=config.local_state_dir,
         enable_gcp_autodiscovery=not config.sample_mode,
     )
+
+    if config.site_mode == "static":
+        return _run_static_pipeline(args, config, store)
 
     # 1. Auto-discover (or create) Cloudflare D1 database 'cmssearch' & bootstrap schema when remote
     d1_meta: dict[str, Any] | None = None
@@ -244,29 +368,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             store.delete(PENDING_LOAD_PATH)
 
     # 2. Manifest discovery / sample generation (strictly validated before any transform or sync)
-    if config.sample_mode:
-        sample_dir = config.work_dir / "sample_ndjson"
-        logger.info("Running in --sample mode (release_date=%s)...", args.release_date)
-        manifest = generate_sample_release(sample_dir, release_date=args.release_date)
-    else:
-        logger.info("Checking CMS NPD manifest at %s...", config.cms_manifest_url or config.cms_downloads_url)
-        manifest = fetch_cms_manifest(
-            downloads_url=config.cms_downloads_url,
-            manifest_url=config.cms_manifest_url,
-        )
-    validate_manifest(manifest)
-    if config.region_scope.active:
-        # A different scope is a different dataset: fold it into the hash so D1/Pages/snapshots re-sync.
-        manifest.manifest_hash = hashlib.sha256(
-            f"{manifest.manifest_hash}|{config.region_scope.scope_key()}".encode("utf-8")
-        ).hexdigest()
-
-    logger.info(
-        "Manifest release_date=%s hash=%s resources=%d",
-        manifest.release_date,
-        manifest.manifest_hash[:12],
-        len(manifest.files),
-    )
+    manifest = _load_manifest(args, config)
 
     # 3. Distinguish D1 sync completion vs full pipeline (D1 + immutable snapshot + Pages deploy)
     d1_sync_interrupted = bool(d1_meta and d1_meta.get("sync_in_progress"))
