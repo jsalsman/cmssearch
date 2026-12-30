@@ -1170,6 +1170,9 @@ def test_static_site_files_match_snapshot(tmp_path: Path, monkeypatch) -> None:
     for i, key in enumerate(index["tiles"]):
         tile = json.loads((data / f"s/t/{key}.json").read_text())
         nets = json.loads((data / f"s/n/{key}.json").read_text())
+        # Every file carries the release version, so a page left open across a redeploy never mixes two releases
+        assert tile["v"] == nets["v"] == index["v"]
+        assert index["flag_counts"][4 * i : 4 * i + 4] == [sum(r[11] == f for r in tile["r"]) for f in range(4)]
         assert tile["h"] == nets["h"] and len(tile["r"]) == index["counts"][i] == len(nets["i"])
         z, x, y = map(int, key.split("-"))
         for row, set_idx in zip(tile["r"], nets["i"], strict=True):
@@ -1185,11 +1188,11 @@ def test_static_site_files_match_snapshot(tmp_path: Path, monkeypatch) -> None:
     # Specialty counts per tile, and name postings pointing at the right listings
     for spec in {s for specs in want_specs.values() for s in specs}:
         body = json.loads((data / f"s/sp/{spec}.json").read_text())
-        got = dict(zip(_undelta(body["t"]), body["n"], strict=True))
-        want: dict[int, int] = {}
+        got = {t: body["n"][4 * k : 4 * k + 4] for k, t in enumerate(_undelta(body["t"]))}
+        want: dict[int, list[int]] = {}
         for row, tile_idx in zip(listings, tile_of, strict=True):
             if spec in row[13]:
-                want[tile_idx] = want.get(tile_idx, 0) + 1
+                want.setdefault(tile_idx, [0, 0, 0, 0])[row[11]] += 1
         assert got == want
     for token in tokenize(f"{listings[0][2]} {listings[0][10]}"):
         shard = token[:3] if token[:2] in index["name_split"] else token[:2]

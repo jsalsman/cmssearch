@@ -45,6 +45,8 @@ interface IndexFile {
   count: number;
   tiles: string[];
   counts: number[];
+  /** Four per tile: listings by row flags (bit 0 individual, bit 1 accepting new patients). */
+  flag_counts: number[];
   centers: number[];
   name_shards: string[];
   name_split: string[];
@@ -57,7 +59,7 @@ interface TileBox {
   east: number;
 }
 
-const SUPPORTED_FORMAT = 1;
+const SUPPORTED_FORMAT = 2;
 const TILE_CACHE_SIZE = 150;
 /** A view needing more than this is drawn from per-tile counts instead of loading every listing. */
 const MAX_DETAIL_TILES = 32;
@@ -97,6 +99,11 @@ async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
 function undelta(deltas: number[]): number[] {
   let acc = 0;
   return deltas.map((d) => (acc += d));
+}
+
+/** Listings at position k of an array holding four counts per entry, one for each value of the row flags. */
+function sumFlags(counts: number[], k: number, flags: number[]): number {
+  return flags.reduce((sum, f) => sum + counts[4 * k + f], 0);
 }
 
 function boxFromKey(key: string): TileBox {
@@ -139,6 +146,8 @@ export class StaticStore {
   private files = new Map<string, Promise<unknown>>();
   private extra = new Map<number, Listing>();
   private specialtyNames = new Map<number, string>();
+  /** Set after a redeploy: copies the browser cached around the switch may be from the old release. */
+  private skipHttpCache = false;
 
   /** Resolves to null when this deployment has no static data (i.e. it is the D1-backed site). */
   static async open(): Promise<StaticStore | null> {
@@ -194,25 +203,32 @@ export class StaticStore {
       return await read();
     } catch (err) {
       if (!(err instanceof StaleDataError)) throw err;
+      this.skipHttpCache = true;
       await this.loadIndex();
       return read();
     }
   }
 
-  private file<T>(rel: string): Promise<T> {
-    let pending = this.files.get(rel) as Promise<T> | undefined;
-    if (!pending) {
-      pending = getJson<T>(`/data/s/${rel}.json?v=${this.index.v}`);
-      this.files.set(rel, pending);
-      pending.catch(() => this.files.delete(rel));
-    }
-    return pending;
+  /** Fetch a data file, rejecting one from any release other than the loaded index's. */
+  private async fetchVersioned<T extends { v: string }>(rel: string): Promise<T> {
+    const { v } = this.index;
+    const init: RequestInit | undefined = this.skipHttpCache ? { cache: "reload" } : undefined;
+    const body = await getJson<T>(`/data/s/${rel}.json?v=${v}`, init);
+    if (body.v !== v) throw new StaleDataError(rel);
+    return body;
   }
 
-  private async versioned<T extends { v: string }>(rel: string): Promise<T> {
-    const body = await this.file<T>(rel);
-    if (body.v !== this.index.v) throw new StaleDataError(rel);
-    return body;
+  private file<T extends { v: string }>(rel: string): Promise<T> {
+    let pending = this.files.get(rel) as Promise<T> | undefined;
+    if (!pending) {
+      const started = this.fetchVersioned<T>(rel);
+      pending = started;
+      this.files.set(rel, started);
+      started.catch(() => {
+        if (this.files.get(rel) === started) this.files.delete(rel);
+      });
+    }
+    return pending;
   }
 
   private tile(i: number): Promise<Tile> {
@@ -221,13 +237,14 @@ export class StaticStore {
       this.tiles.delete(i); // re-insert below: Map order is the LRU order
     } else {
       const expected = this.index.counts[i];
-      pending = getJson<{ h: string; r: Row[] }>(`/data/s/t/${this.index.tiles[i]}.json?v=${this.index.v}`).then(
-        (raw) => {
-          if (raw.r.length !== expected) throw new StaleDataError(this.index.tiles[i]);
-          return { hash: raw.h, listings: raw.r.map((r) => this.toListing(r)) };
-        },
-      );
-      pending.catch(() => this.tiles.delete(i));
+      const started = this.fetchVersioned<{ v: string; h: string; r: Row[] }>(`t/${this.index.tiles[i]}`).then((raw) => {
+        if (raw.r.length !== expected) throw new StaleDataError(this.index.tiles[i]);
+        return { hash: raw.h, listings: raw.r.map((r) => this.toListing(r)) };
+      });
+      pending = started;
+      started.catch(() => {
+        if (this.tiles.get(i) === started) this.tiles.delete(i);
+      });
     }
     this.tiles.set(i, pending);
     if (this.tiles.size > TILE_CACHE_SIZE) {
@@ -259,11 +276,14 @@ export class StaticStore {
     };
   }
 
-  /** Per-tile listing counts for any of the ids (summed, so a listing with two of them counts twice). */
-  private async tileCounts(folder: "sp" | "nt", ids: number[]): Promise<Map<number, number>> {
+  /**
+   * Per-tile listing counts for any of the ids (summed, so a listing with two of them counts twice), limited to
+   * listings with one of the given row flags.
+   */
+  private async tileCounts(folder: "sp" | "nt", ids: number[], flags: number[]): Promise<Map<number, number>> {
     const out = new Map<number, number>();
     const known = ids.map((id) =>
-      this.versioned<{ v: string; t: number[]; n: number[] }>(`${folder}/${id}`).catch((err) => {
+      this.file<{ v: string; t: number[]; n: number[] }>(`${folder}/${id}`).catch((err) => {
         // An id from an old shared link that this release no longer has matches nothing; it is not a redeploy
         // unless the index itself is out of date.
         if (err instanceof StaleDataError) return this.confirmMissing(err);
@@ -272,7 +292,7 @@ export class StaticStore {
     );
     for (const body of await Promise.all(known)) {
       if (!body) continue;
-      undelta(body.t).forEach((tile, k) => out.set(tile, (out.get(tile) ?? 0) + body.n[k]));
+      undelta(body.t).forEach((tile, k) => out.set(tile, (out.get(tile) ?? 0) + sumFlags(body.n, k, flags)));
     }
     return out;
   }
@@ -285,7 +305,7 @@ export class StaticStore {
 
   /** Row tests for "takes any of these networks", one per tile. */
   private async networkTests(networkIds: number[], tileIds: number[]): Promise<Array<(row: number) => boolean>> {
-    const { ids } = await this.versioned<{ v: string; ids: number[] }>("networks");
+    const { ids } = await this.file<{ v: string; ids: number[] }>("networks");
     const wanted = new Set(networkIds.map((id) => ids.indexOf(id)).filter((k) => k >= 0));
     return Promise.all(
       tileIds.map(async (i) => {
@@ -299,7 +319,7 @@ export class StaticStore {
   private async tileNetworks(i: number): Promise<{ sets: number[][]; rows: number[] }> {
     const [tile, raw] = await Promise.all([
       this.tile(i),
-      this.file<{ h: string; s: number[][]; i: number[] }>(`n/${this.index.tiles[i]}`),
+      this.file<{ v: string; h: string; s: number[][]; i: number[] }>(`n/${this.index.tiles[i]}`),
     ]);
     if (raw.h !== tile.hash) throw new StaleDataError(this.index.tiles[i]);
     return { sets: raw.s, rows: raw.i };
@@ -322,9 +342,15 @@ export class StaticStore {
       lon: ((p.west + lonSpan / 2 + 540) % 360) - 180,
     };
 
+    // Row flags (bit 0 individual, bit 1 accepting) that pass the provider-type and accepting-patients filters
+    const flags = [0, 1, 2, 3].filter(
+      (f) =>
+        (!p.providerType || p.providerType === "all" || (f & 1 ? "individual" : "organization") === p.providerType) &&
+        (!p.acceptingNewPatients || (f & 2) !== 0),
+    );
     const [specTiles, netTiles] = await Promise.all([
-      specialtyIds.length > 0 ? this.tileCounts("sp", specialtyIds) : null,
-      networkIds.length > 0 ? this.tileCounts("nt", networkIds) : null,
+      specialtyIds.length > 0 ? this.tileCounts("sp", specialtyIds, flags) : null,
+      networkIds.length > 0 ? this.tileCounts("nt", networkIds, flags) : null,
     ]);
 
     // Upper bound on matches per candidate tile, from the count files alone
@@ -333,7 +359,7 @@ export class StaticStore {
       if (b.south > p.north || b.north < p.south) return;
       if (!ranges.some(([w, e]) => b.west <= e && b.east >= w)) return;
       const n = Math.min(
-        this.index.counts[i],
+        sumFlags(this.index.flag_counts, i, flags),
         specTiles ? (specTiles.get(i) ?? 0) : Infinity,
         netTiles ? (netTiles.get(i) ?? 0) : Infinity,
       );
@@ -434,7 +460,7 @@ export class StaticStore {
         try {
           const [{ sets, rows }, { ids }] = await Promise.all([
             this.tileNetworks(i),
-            this.versioned<{ v: string; ids: number[] }>("networks"),
+            this.file<{ v: string; ids: number[] }>("networks"),
           ]);
           return { listing, networkIds: sets[rows[row]].map((k) => ids[k]) };
         } catch (err) {
@@ -510,7 +536,7 @@ export class StaticStore {
       key = token.slice(0, 3);
     }
     if (!this.shards.has(key)) return [];
-    const { t } = await this.versioned<{ v: string; t: Record<string, number[] | 0> }>(`q/${key}`);
+    const { t } = await this.file<{ v: string; t: Record<string, number[] | 0> }>(`q/${key}`);
     const out = new Set<number>();
     for (const [word, deltas] of Object.entries(t)) {
       if (!word.startsWith(token)) continue;

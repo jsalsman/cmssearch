@@ -3,7 +3,7 @@
 Layout inside the deployed site (all paths under /data):
 
   static_index.json          tile list + row counts, release info, name-shard list; loaded once by the SPA
-  s/t/<z>-<x>-<y>.json       one quadtree tile of listings: {"h": tile hash, "r": [row, ...]}
+  s/t/<z>-<x>-<y>.json       one quadtree tile of listings: {"v": release, "h": tile hash, "r": [row, ...]}
   s/n/<z>-<x>-<y>.json       insurance networks per listing, aligned with the rows of the same tile
   s/sp/<specialty_id>.json   tiles holding a specialty and how many listings each has, so a search skips every
                              other tile and a zoomed-out map can show counts without loading any
@@ -13,6 +13,9 @@ Layout inside the deployed site (all paths under /data):
 
 A row is [id, fhir_id, name, address, city, state, zip, phone, lat, lon, org_name, flags,
 practitioner_count, [specialty_id, ...]] with flags bit 0 = individual, bit 1 = accepting new patients.
+Per-tile counts ("flag_counts" in the index, "n" in s/sp and s/nt) hold four numbers per tile, one for each value
+of flags, so the provider-type and accepting-patients filters also apply to zoomed-out totals.
+Every file carries the release version "v"; the reader reloads the index when one does not match.
 Clinician rosters are not included; the SPA reads them from the public CMS FHIR API on click.
 
 web/src/static/store.ts is the reader; keep the cell math, tokenizer and formats in step with it.
@@ -39,7 +42,7 @@ import pyarrow as pa
 logger = logging.getLogger(__name__)
 
 # Bump when the file formats change, so an unchanged CMS release is still rebuilt and redeployed.
-STATIC_FORMAT_VERSION = 1
+STATIC_FORMAT_VERSION = 2
 
 # Snapshot tables this builder reads (the only ones a static-mode transform exports).
 STATIC_SNAPSHOT_TABLES = [
@@ -67,6 +70,10 @@ HEADERS_FILE = """/data/static_index.json
 /data/s/*
   Cache-Control: public, max-age=604800
 """
+
+# Row flags: bit 0 = individual, bit 1 = accepting new patients
+_FLAGS_SQL = """((CASE WHEN l.provider_type = 'individual' THEN 1 ELSE 0 END)
+                     + (CASE WHEN l.accepting_new_patients = 1 THEN 2 ELSE 0 END))"""
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 
@@ -165,6 +172,18 @@ def _grouped(cur: duckdb.DuckDBPyConnection) -> Iterator[tuple[int, list[tuple[A
         yield key, group
 
 
+def _flag_counts(rows: list[tuple[Any, ...]]) -> tuple[list[int], list[int]]:
+    """Turn (_, tile, flags, count) rows ordered by tile into (tiles, four counts per tile)."""
+    tiles: list[int] = []
+    counts: list[int] = []
+    for _ref, tile, flags, n in rows:
+        if not tiles or tiles[-1] != tile:
+            tiles.append(int(tile))
+            counts.extend((0, 0, 0, 0))
+        counts[len(counts) - 4 + int(flags)] = int(n)
+    return tiles, counts
+
+
 def _write_name_index(writer: _Writer, postings: dict[str, array], version: str) -> tuple[list[str], list[str]]:
     """Write postings sharded by 2-char prefix, splitting oversized shards by 3 chars."""
     by_prefix: dict[str, list[str]] = {}
@@ -255,7 +274,12 @@ def build_static_data(
         total = len(packed)
         del packed, codes, tile_col
         con.register("_tiles", tiles_tbl)
-        con.execute("CREATE TABLE loc_tile AS SELECT id, tile FROM _tiles")
+        con.execute(
+            f"""
+            CREATE TABLE loc_tile AS
+            SELECT t.id, t.tile, {_FLAGS_SQL} AS flags FROM _tiles t JOIN {src('locations')} l ON l.id = t.id
+            """
+        )
         con.unregister("_tiles")
         del tiles_tbl
 
@@ -266,12 +290,12 @@ def build_static_data(
         postings: dict[str, array] = {}
         tile_hash: list[str] = [""] * len(leaves)
         centers: list[float] = [0.0] * (2 * len(leaves))
+        flag_counts = [0] * (4 * len(leaves))
         cur = con.execute(
             f"""
             SELECT t.tile, l.id, l.fhir_id, l.name, l.address, l.city, l.state, l.zip, l.phone,
                    ROUND(l.lat, 5), ROUND(l.lon, 5), COALESCE(o.name, ''),
-                   (CASE WHEN l.provider_type = 'individual' THEN 1 ELSE 0 END)
-                     + (CASE WHEN l.accepting_new_patients = 1 THEN 2 ELSE 0 END),
+                   t.flags,
                    l.practitioner_count, COALESCE(s.ids, [])
             FROM {src('locations')} l
             JOIN loc_tile t ON t.id = l.id
@@ -288,10 +312,11 @@ def build_static_data(
             rows = [list(r[1:]) for r in group]
             digest = hashlib.sha256(b"".join(int(r[0]).to_bytes(8, "big") for r in rows)).hexdigest()[:8]
             tile_hash[tile] = digest
-            writer.write(f"s/t/{keys[tile]}.json", {"h": digest, "r": rows})
+            writer.write(f"s/t/{keys[tile]}.json", {"v": version, "h": digest, "r": rows})
             centers[2 * tile] = round(sum(r[8] for r in rows) / len(rows), 3)
             centers[2 * tile + 1] = round(sum(r[9] for r in rows) / len(rows), 3)
             for r in rows:
+                flag_counts[4 * tile + r[11]] += 1
                 for token in tokenize(f"{r[2]} {r[10]} {r[4]}"):
                     plist = postings.get(token)
                     if plist is None:
@@ -322,7 +347,8 @@ def build_static_data(
             sets: dict[tuple[int, ...], int] = {}
             row_set = [sets.setdefault(tuple(r[1]), len(sets)) for r in group]
             writer.write(
-                f"s/n/{keys[tile]}.json", {"h": tile_hash[tile], "s": [list(s) for s in sets], "i": row_set}
+                f"s/n/{keys[tile]}.json",
+                {"v": version, "h": tile_hash[tile], "s": [list(s) for s in sets], "i": row_set},
             )
 
         # 4. Which tiles contain each specialty / network. Every id gets a file, so "none" is explicit.
@@ -333,15 +359,13 @@ def build_static_data(
             pending = set(all_ids)
             cur = con.execute(
                 f"""
-                SELECT x.{column}, t.tile, COUNT(DISTINCT x.location_id)
-                FROM {src(table)} x JOIN loc_tile t ON t.id = x.location_id GROUP BY 1, 2 ORDER BY 1, 2
+                SELECT x.{column}, t.tile, t.flags, COUNT(DISTINCT x.location_id)
+                FROM {src(table)} x JOIN loc_tile t ON t.id = x.location_id GROUP BY 1, 2, 3 ORDER BY 1, 2, 3
                 """
             )
             for ref_id, group in _grouped(cur):
-                writer.write(
-                    f"s/{folder}/{ref_id}.json",
-                    {"v": version, "t": _deltas([int(r[1]) for r in group]), "n": [int(r[2]) for r in group]},
-                )
+                tiles, per_flag = _flag_counts(group)
+                writer.write(f"s/{folder}/{ref_id}.json", {"v": version, "t": _deltas(tiles), "n": per_flag})
                 pending.discard(int(ref_id))
             for ref_id in sorted(pending):
                 writer.write(f"s/{folder}/{ref_id}.json", {"v": version, "t": [], "n": []})
@@ -358,6 +382,7 @@ def build_static_data(
             "count": total,
             "tiles": keys,
             "counts": counts,
+            "flag_counts": flag_counts,
             "centers": centers,
             "name_shards": shards,
             "name_split": split,
