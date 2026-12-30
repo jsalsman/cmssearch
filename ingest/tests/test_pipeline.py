@@ -1145,6 +1145,9 @@ def test_static_site_files_match_snapshot(tmp_path: Path, monkeypatch) -> None:
     site = deploys[-1]
     assert (site / "index.html").exists() and (site / "data" / "plans.json").exists()
     assert "/data/s/*" in (site / "_headers").read_text()
+    # plans.json names the networks in the tiles, so it has to be recognizable as the same release
+    plans_v = json.loads((site / "data" / "plans.json").read_text())["v"]
+    assert plans_v == json.loads((site / "data" / "static_index.json").read_text())["v"]
 
     # Small tiles exercise the quadtree; every file must agree with the snapshot
     data = tmp_path / "data"
@@ -1199,6 +1202,62 @@ def test_static_site_files_match_snapshot(tmp_path: Path, monkeypatch) -> None:
         postings = json.loads((data / f"s/q/{shard}.json").read_text())["t"][token]
         expected = [i for i, r in enumerate(listings) if token in tokenize(f"{r[2]} {r[10]} {r[4]}")]
         assert _undelta(postings) == expected
+
+
+def test_switching_site_modes_redeploys_an_unchanged_release(tmp_path: Path, monkeypatch) -> None:
+    """Both modes deploy to one Pages project, so each must redeploy after the other replaced its site."""
+    import ingest.main as main_mod
+
+    dist, db_path = tmp_path / "dist", tmp_path / "modes.sqlite"
+    dist.mkdir()
+    (dist / "index.html").write_text("<html></html>")
+    _init_sqlite_from_migration(db_path)
+    monkeypatch.setenv("LOCAL_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setenv("INGEST_WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setattr(main_mod.IngestConfig, "web_dist_dir", dist)
+    monkeypatch.setattr(main_mod.IngestConfig, "plans_web_out", tmp_path / "plans.json")
+    deploys: list[tuple[str, str]] = []
+    fail = {"next": False}
+
+    def deployer(mode: str):
+        def deploy(config, manifest, **_kw):
+            deploys.append((mode, config.pages_branch))
+            if fail["next"]:
+                fail["next"] = False
+                raise RuntimeError("simulated deploy failure")
+            return {"skipped": False}
+
+        return deploy
+
+    monkeypatch.setattr(main_mod, "deploy_cloudflare_pages", deployer("d1"))
+    monkeypatch.setattr(main_mod, "deploy_static_pages", deployer("static"))
+
+    def run(mode: str) -> list[tuple[str, str]]:
+        deploys.clear()
+        assert run_pipeline(parse_args(["--sample", "--site-mode", mode, "--local-d1-sqlite", str(db_path)])) == 0
+        return list(deploys)
+
+    assert run("d1") == [("d1", "main")]
+    # Sites deployed before the mode was recorded are D1 sites and need no redeploy
+    (tmp_path / "state" / "state" / "pages_mode.json").unlink(missing_ok=True)
+    assert run("d1") == []
+
+    # A preview on another branch leaves the production branch alone
+    monkeypatch.setenv("CLOUDFLARE_PAGES_BRANCH", "national")
+    assert run("static") == [("static", "national")]
+    monkeypatch.delenv("CLOUDFLARE_PAGES_BRANCH")
+    assert run("d1") == []
+
+    # Same release throughout: every switch redeploys once, then settles
+    for mode in ("static", "d1", "static"):
+        assert run(mode) == [(mode, "main")]
+        assert run(mode) == []
+
+    # A switch that failed part-way may or may not have replaced the site, so going back redeploys too
+    fail["next"] = True
+    with pytest.raises(RuntimeError, match="simulated deploy failure"):
+        run("d1")
+    assert run("static") == [("static", "main")]
 
 
 def test_static_site_names_zips_from_listings(tmp_path: Path) -> None:

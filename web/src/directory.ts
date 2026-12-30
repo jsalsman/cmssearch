@@ -34,7 +34,9 @@ const PLANS_PER_NETWORK = 8;
 
 export async function openDirectory(refData: ReferenceDataStore): Promise<Directory> {
   const store = await StaticStore.open();
-  return store ? new StaticDirectory(store, refData) : openD1Directory();
+  if (!store) return openD1Directory();
+  await refData.alignPlans(store.version);
+  return new StaticDirectory(store, refData);
 }
 
 async function openD1Directory(): Promise<Directory> {
@@ -84,12 +86,15 @@ class StaticDirectory implements Directory {
 
   async search(params: BboxQueryParams, signal: AbortSignal): Promise<BboxResponse> {
     const resp = await this.store.search(params);
+    // The search may have moved to a newer release; plan suggestions should follow it
+    void this.refData.alignPlans(this.store.version);
     signal.throwIfAborted();
     return resp;
   }
 
   async locationDetail(id: number, near: LatLon | null, signal: AbortSignal): Promise<LocationDetailResponse> {
     const found = await this.store.findListing(id, near);
+    await this.refData.alignPlans(this.store.version);
     signal.throwIfAborted();
     if (!found) throw new Error("Facility not found in this release");
     const { listing } = found;
@@ -108,7 +113,7 @@ class StaticDirectory implements Directory {
 
   private networkSummaries(ids: number[]): NetworkSummary[] {
     const wanted = new Set(ids);
-    return this.refData.plans.networks
+    const summaries = this.refData.plans.networks
       .filter((n) => wanted.has(n.id))
       .map((n) => {
         const plans = this.refData.plans.plans.filter((p) => p.network_ids.includes(n.id));
@@ -120,6 +125,13 @@ class StaticDirectory implements Directory {
           plans: plans.slice(0, PLANS_PER_NETWORK).map((p) => ({ id: p.id, name: p.name, plan_type: p.type })),
         };
       });
+    // Never report "no networks" just because their names did not load
+    const unnamed = wanted.size - summaries.length;
+    if (unnamed > 0) {
+      const name = `${unnamed} ${summaries.length > 0 ? "more " : ""}${unnamed === 1 ? "network" : "networks"}`;
+      summaries.push({ id: 0, name: `${name} (names could not be loaded)`, payer_name: "", total_plan_count: 0, plans: [] });
+    }
+    return summaries;
   }
 
   async searchNames(query: string, center: LatLon, signal: AbortSignal): Promise<SearchMatch[]> {

@@ -53,6 +53,8 @@ export interface PlansBundle {
   networks: NetworkItem[];
   /** Present when the ingest was limited to a region (e.g. one county). */
   region?: RegionView;
+  /** Static site only: release version, equal to the data files' "v". */
+  v?: string;
 }
 
 export interface LocationPin {

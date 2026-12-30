@@ -20,6 +20,7 @@ import json
 import logging
 import shutil
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -114,6 +115,43 @@ def _scope_key(config: IngestConfig) -> str:
     return config.region_scope.scope_key() if config.region_scope.active else ""
 
 
+# Which kind of site each Pages branch serves. Both modes deploy to the same project, so either one's own
+# "already deployed" marker is only valid while its mode is still the live one.
+PAGES_MODE_PATH = "state/pages_mode.json"
+
+
+def _live_site_mode(config: IngestConfig, store: Any) -> str | None:
+    """Mode last deployed to this Pages branch: "" if a deploy did not finish, None if never recorded."""
+    mode = (store.read_json(PAGES_MODE_PATH) or {}).get(config.pages_branch)
+    return None if mode is None else str(mode)
+
+
+def _d1_site_is_live(config: IngestConfig, store: Any) -> bool:
+    # Deployments made before the mode was recorded were all D1 sites
+    return _live_site_mode(config, store) in (None, "d1")
+
+
+def _deploy_and_record_mode(
+    config: IngestConfig, store: Any, mode: str, deploy: Callable[[], dict[str, Any]]
+) -> dict[str, Any]:
+    """Run a Pages deploy, recording the mode only once it succeeds so an interrupted switch is redone."""
+    if config.skip_pages_deploy:
+        return deploy()
+    modes = store.read_json(PAGES_MODE_PATH) or {}
+    if modes.get(config.pages_branch) != mode:
+        store.write_json(PAGES_MODE_PATH, {**modes, config.pages_branch: ""})
+    summary = deploy()
+    if not summary.get("skipped", False):
+        store.write_json(PAGES_MODE_PATH, {**modes, config.pages_branch: mode})
+    return summary
+
+
+def _deploy_d1_site(config: IngestConfig, manifest: ReleaseManifest, store: Any) -> dict[str, Any]:
+    return _deploy_and_record_mode(
+        config, store, "d1", lambda: deploy_cloudflare_pages(config=config, manifest=manifest)
+    )
+
+
 def _run_pending_piece(pending: dict[str, Any], full_dir: Path, config: IngestConfig, store: Any) -> int:
     """Sync the next piece of a pieced full load; the last piece completes the release normally."""
     pieces = int(pending["pieces"])
@@ -158,10 +196,10 @@ def _run_pending_piece(pending: dict[str, Any], full_dir: Path, config: IngestCo
 
     if not final:
         pages_summary: dict[str, Any] = {"skipped": True, "reason": "already deployed for this load"}
-        if not pending.get("pages_deployed"):
+        if not pending.get("pages_deployed") or not _d1_site_is_live(config, store):
             # Publish this release's plans.json / region view now; D1 fills in over the next runs.
             # Advance the piece only after this succeeds, so a failed deploy is retried next run.
-            pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
+            pages_summary = _deploy_d1_site(config, manifest, store)
         pending["pages_deployed"] = True
         pending["next_piece"] = piece + 1
         store.write_json(PENDING_LOAD_PATH, pending)
@@ -178,7 +216,7 @@ def _run_pending_piece(pending: dict[str, Any], full_dir: Path, config: IngestCo
     d1_state["snapshot_prefix"] = pending["snapshot_prefix"]
     store.write_json("state/d1_manifest.json", d1_state)
     store.delete(PENDING_LOAD_PATH)
-    pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
+    pages_summary = _deploy_d1_site(config, manifest, store)
     if not pages_summary.get("skipped", False):
         mark_pages_deployed_in_d1(manifest=manifest, config=config)
     store.write_json("state/last_manifest.json", d1_state)
@@ -234,7 +272,11 @@ def _run_static_pipeline(args: argparse.Namespace, config: IngestConfig, store: 
     state = store.read_json(STATIC_STATE_PATH) or {}
     # The branch is part of the key, so a release previewed on another branch still deploys to production.
     release_key = f"{manifest.manifest_hash}|format={STATIC_FORMAT_VERSION}|branch={config.pages_branch}"
-    if not config.force and state.get("deployed_key") == release_key:
+    if (
+        not config.force
+        and state.get("deployed_key") == release_key
+        and _live_site_mode(config, store) == "static"
+    ):
         logger.info(
             "Static site for CMS NPD release %s (%s) is already deployed; exiting with status 0.",
             manifest.release_date,
@@ -277,7 +319,12 @@ def _run_static_pipeline(args: argparse.Namespace, config: IngestConfig, store: 
         threads=config.duckdb_threads,
         temp_dir=config.work_dir / "duckdb_static_tmp",
     )
-    pages_summary = deploy_static_pages(config=config, manifest=manifest, dist_dir=dist_dir)
+    pages_summary = _deploy_and_record_mode(
+        config,
+        store,
+        "static",
+        lambda: deploy_static_pages(config=config, manifest=manifest, dist_dir=dist_dir),
+    )
     if not pages_summary.get("skipped", False):
         state["deployed_key"] = release_key
         state["release_date"] = manifest.release_date
@@ -379,7 +426,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
         and d1_meta.get("manifest_hash") == manifest.manifest_hash
     )
     pages_already_deployed = config.skip_pages_deploy or bool(
-        d1_meta and d1_meta.get("pages_deployed_hash") == manifest.manifest_hash
+        d1_meta
+        and d1_meta.get("pages_deployed_hash") == manifest.manifest_hash
+        and _d1_site_is_live(config, store)
     )
     d1_snapshot_state = store.read_json("state/d1_manifest.json")
     snapshot_already_persisted = bool(
@@ -523,7 +572,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             store.write_json("state/d1_manifest.json", d1_state)
 
     # 7. Publish refreshed static SPA + Pages Functions (including updated plans.json) to Cloudflare Pages
-    pages_summary = deploy_cloudflare_pages(config=config, manifest=manifest)
+    pages_summary = _deploy_d1_site(config, manifest, store)
 
     if d1_paused:
         # Pages now serves this region's plans.json/map center over the partially loaded D1.

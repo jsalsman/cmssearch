@@ -165,8 +165,9 @@ export class StaticStore {
     return this.index.release_date;
   }
 
-  get manifestHash(): string {
-    return this.index.manifest_hash;
+  /** Version shared by every file of the loaded release. */
+  get version(): string {
+    return this.index.v;
   }
 
   setSpecialtyNames(names: Map<number, string>): void {

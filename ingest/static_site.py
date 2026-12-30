@@ -9,6 +9,7 @@ Layout inside the deployed site (all paths under /data):
                              other tile and a zoomed-out map can show counts without loading any
   s/nt/<network_id>.json     same for an insurance network
   s/q/<prefix>.json          name search postings: token -> delta-coded listing ordinals
+  plans.json                 plan and network names (also used by the D1 site), plus the release version "v" here
   s/networks.json            network ids addressed by position from s/n files
 
 A row is [id, fhir_id, name, address, city, state, zip, phone, lat, lon, org_name, flags,
@@ -391,6 +392,7 @@ def build_static_data(
     if writer.files > MAX_FILES:
         raise RuntimeError(f"Static site has {writer.files} data files; Cloudflare Pages Free allows 20,000 in all.")
     summary = {
+        "version": version,
         "locations": total,
         "tiles": len(leaves),
         "tile_cap": cap,
@@ -445,9 +447,11 @@ def build_static_dist(web_dist_dir: Path, plans_json: Path, out_dir: Path, **bui
     shutil.copytree(web_dist_dir, out_dir, ignore=shutil.ignore_patterns("release_meta.json"))
     data_dir = out_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
-    if plans_json.exists():
-        shutil.copy2(plans_json, data_dir / "plans.json")
     summary = build_static_data(data_dir=data_dir, **build_kwargs)
+    if plans_json.exists():
+        # Same release version as the tiles, so the SPA can tell when its copy is out of date
+        plans = json.loads(plans_json.read_text(encoding="utf-8"))
+        (data_dir / "plans.json").write_bytes(_dumps({**plans, "v": summary["version"]}))
     summary["zip_places_filled"] = fill_zip_places(data_dir / "zcta.json", build_kwargs["snapshot_dir"])
     (out_dir / "_headers").write_text(HEADERS_FILE, encoding="utf-8")
     return summary
