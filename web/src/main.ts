@@ -11,7 +11,7 @@ import { DEFAULT_STATE, readStateFromUrl, urlHasViewport, writeStateToUrl } from
 import type { AppFilterState, LocationPin, SearchMatch, ZctaEntry } from "./types";
 
 interface ComboboxController<T> {
-  /** `keepActive` keeps the highlighted option when items were only appended. */
+  /** `keepActive` keeps the highlighted option and scroll position when a list is refreshed. */
   render: (
     items: T[],
     format: (item: T) => { title: string; subtitle?: string },
@@ -20,6 +20,8 @@ interface ComboboxController<T> {
   renderEmpty: (message: string) => void;
   close: () => void;
   isOpen: () => boolean;
+  /** True once the user has highlighted an option or scrolled the list. */
+  isBrowsed: () => boolean;
 }
 
 /**
@@ -79,7 +81,9 @@ function createCombobox<T>(
     format: (item: T) => { title: string; subtitle?: string },
     keepActive = false,
   ): void {
-    const previousActive = keepActive ? activeIndex : -1;
+    // Keep the same option highlighted, not the same position: the refreshed list may differ
+    const previousItem = keepActive ? currentItems[activeIndex] : undefined;
+    const scrollTop = keepActive ? dropdown.scrollTop : 0;
     currentItems = items;
     activeIndex = -1;
     input.removeAttribute("aria-activedescendant");
@@ -110,7 +114,9 @@ function createCombobox<T>(
     });
     dropdown.classList.remove("hidden");
     input.setAttribute("aria-expanded", "true");
-    if (previousActive >= 0) setActive(previousActive);
+    dropdown.scrollTop = scrollTop;
+    const previousIndex = previousItem === undefined ? -1 : items.indexOf(previousItem);
+    if (previousIndex >= 0) setActive(previousIndex);
   }
 
   input.addEventListener("keydown", (e) => {
@@ -152,6 +158,7 @@ function createCombobox<T>(
     renderEmpty,
     close,
     isOpen: () => !dropdown.classList.contains("hidden"),
+    isBrowsed: () => activeIndex >= 0 || dropdown.scrollTop > 0,
   };
 }
 
@@ -648,9 +655,12 @@ async function bootstrap(): Promise<void> {
         } catch {
           failed = true;
         }
-        if (stale() || document.activeElement !== nameInput) return;
+        // A closed list means the user picked something or dismissed it; do not open it again
+        if (stale() || document.activeElement !== nameInput || !nameCombo.isOpen()) return;
         if (clinicians.length > 0) {
-          nameCombo.render([...places.slice(0, 7), ...clinicians], formatMatch, true);
+          // Shorten the facilities so clinicians are easy to see, unless the user is already going through them
+          const shown = nameCombo.isBrowsed() ? places : places.slice(0, 7);
+          nameCombo.render([...shown, ...clinicians], formatMatch, true);
         } else if (places.length === 0) {
           nameCombo.renderEmpty(
             failed
