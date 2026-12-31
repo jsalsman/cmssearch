@@ -502,6 +502,7 @@ def test_insurer_networks_become_one_choice(site_env: Path, tmp_path: Path) -> N
         return sum(json.loads((tmp_path / "data" / "s" / "nt" / f"{name}.json").read_text())["n"])
 
     assert (listed("1"), listed("2"), listed("aetna"), listed("kaiser")) == (6, 7, 7, 0)
+    assert json.loads((tmp_path / "data" / "s" / "nt" / "aetna.json").read_text())["ids"] == [1, 2]
 
 
 def test_plan_search_leaves_out_networks_without_locations(tmp_path: Path) -> None:

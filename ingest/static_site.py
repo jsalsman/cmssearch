@@ -8,7 +8,8 @@ Layout inside the deployed site (all paths under /data):
   s/sp/<specialty_id>.json   tiles holding a specialty and how many listings each has, so a search skips every
                              other tile and a zoomed-out map can show counts without loading any
   s/nt/<network_id>.json     same for an insurance network
-  s/nt/<insurer key>.json    same for all networks of an insurer in INSURERS, counting each listing once
+  s/nt/<insurer key>.json    same for all networks of an insurer in INSURERS, counting each listing once;
+                             "ids" has those network ids
   s/q/<prefix>.json          name search postings: token -> delta-coded listing ordinals
   plans.json                 plan and network names, plus the release version "v"; only those with listings.
                              "unlinked" has the names of the other plans: [[insurer, [plan, ...]], ...].
@@ -402,7 +403,7 @@ def build_static_data(
 
         # 5. The same for all networks of one insurer; adding up their files would count shared listings repeatedly.
         by_insurer: dict[str, list[int]] = {}
-        for net_id, name, payer in con.execute(f"SELECT id, name, payer_name FROM {src('networks')}").fetchall():
+        for net_id, name, payer in con.execute(f"SELECT id, name, payer_name FROM {src('networks')} ORDER BY id").fetchall():
             if found := insurer_of(name or "", payer or ""):
                 by_insurer.setdefault(found[0], []).append(int(net_id))
         for key, ids in sorted(by_insurer.items()):
@@ -414,7 +415,7 @@ def build_static_data(
                 """
             ).fetchall()
             tiles, per_flag = _flag_counts(group)
-            writer.write(f"s/nt/{key}.json", {"v": version, "t": _deltas(tiles), "n": per_flag})
+            writer.write(f"s/nt/{key}.json", {"v": version, "ids": ids, "t": _deltas(tiles), "n": per_flag})
     finally:
         con.close()
 

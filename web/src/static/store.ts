@@ -64,6 +64,14 @@ interface TileBox {
   east: number;
 }
 
+/** Listings per tile with one specialty, network or insurer; an insurer's file also has its network ids. */
+interface CountFile {
+  v: string;
+  t: number[];
+  n: number[];
+  ids?: number[];
+}
+
 const SUPPORTED_FORMAT = 3;
 const TILE_CACHE_SIZE = 150;
 /** A view needing more than this is drawn from per-tile counts instead of loading every listing. */
@@ -308,19 +316,20 @@ export class StaticStore {
    */
   private async tileCounts(folder: "sp" | "nt", ids: Array<number | string>, flags: number[]): Promise<Map<number, number>> {
     const out = new Map<number, number>();
-    const known = ids.map((id) =>
-      this.file<{ v: string; t: number[]; n: number[] }>(`${folder}/${id}`).catch((err) => {
-        // An id from an old shared link that this release no longer has matches nothing; it is not a redeploy
-        // unless the index itself is out of date.
-        if (err instanceof StaleDataError) return this.confirmMissing(err);
-        throw err;
-      }),
-    );
-    for (const body of await Promise.all(known)) {
+    for (const body of await Promise.all(ids.map((id) => this.countFile(`${folder}/${id}`)))) {
       if (!body) continue;
       undelta(body.t).forEach((tile, k) => out.set(tile, (out.get(tile) ?? 0) + sumFlags(body.n, k, flags)));
     }
     return out;
+  }
+
+  private countFile(path: string): Promise<CountFile | null> {
+    return this.file<CountFile>(path).catch((err) => {
+      // An id from an old shared link that this release no longer has matches nothing; it is not a redeploy
+      // unless the index itself is out of date.
+      if (err instanceof StaleDataError) return this.confirmMissing(err);
+      throw err;
+    });
   }
 
   private async confirmMissing(err: StaleDataError): Promise<null> {
@@ -358,7 +367,7 @@ export class StaticStore {
   /** How many listings a search would find for any set of networks, or null if the view is too wide to load. */
   networkCounts(params: BboxQueryParams): Promise<NetworkCounts | null> {
     return this.fresh(async () => {
-      const view = await this.viewFor({ ...params, networkIds: [] });
+      const view = await this.viewFor({ ...params, networkIds: [], insurer: "" });
       if (!view.small) return null;
       const [{ ids }, tiles, networks] = await Promise.all([
         this.file<{ v: string; ids: number[] }>("networks"),
@@ -414,7 +423,9 @@ export class StaticStore {
     );
     const [specTiles, netTiles] = await Promise.all([
       specialtyIds.length > 0 ? this.tileCounts("sp", specialtyIds, flags) : null,
-      networkIds.length > 0 ? this.tileCounts("nt", p.insurer ? [p.insurer] : networkIds, flags) : null,
+      p.insurer || networkIds.length > 0
+        ? this.tileCounts("nt", p.insurer ? [p.insurer] : networkIds, flags)
+        : null,
     ]);
 
     // Upper bound on matches per candidate tile, from the count files alone
@@ -452,8 +463,10 @@ export class StaticStore {
   }
 
   private async searchOnce(p: BboxQueryParams): Promise<BboxResponse> {
-    const networkIds = p.networkIds ?? [];
     const { origin, center, ranges, upTo, candidates, small, wantedSpecs, milesIfMatch } = await this.viewFor(p);
+    // An insurer's networks come from its count file: p.networkIds may be from before a redeploy
+    const insurerFile = p.insurer ? await this.countFile(`nt/${p.insurer}`) : null;
+    const networkIds = insurerFile?.ids ?? p.networkIds ?? [];
 
     /** Matches in these tiles, nearest first within each group; the first `withCare` have care information. */
     const collect = async (tileIds: number[]): Promise<{ pins: LocationPin[]; withCare: number }> => {
