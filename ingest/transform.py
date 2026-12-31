@@ -83,7 +83,8 @@ def _extract_nucc_codes(codeable_concepts: Any) -> list[str]:
 
 # Words in an organization's name that rule out a solo practice, even if CMS lists only one clinician for it.
 NOT_A_SOLO_PRACTICE = (
-    r"\b(PHARMAC[A-Z]*|FARMACIA|DRUGS?|HOSPITALS?|HOSPICE|MEDICAL CENTER|SURGERY CENTER|AMBULANCE|FIRE DEP[A-Z]*)\b"
+    r"\b(PHARMAC[A-Z]*|FARMACIA|DRUGS?|HOSPITALS?|HOSPICE|MEDICAL CENTER|SURGERY CENTER|HEALTH SYSTEM"
+    r"|HOME ?CARE|HOME HEALTH[A-Z]*|AMBULANCE|FIRE DEP[A-Z]*)\b"
 )
 
 
