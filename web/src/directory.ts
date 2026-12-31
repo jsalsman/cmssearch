@@ -4,7 +4,7 @@
  */
 import type { ReferenceDataStore } from "./data/reference";
 import { fetchRoster, searchClinicians, wordsMatched, type ClinicianPlace, type RosterPage } from "./static/cmsApi";
-import { displayName, haversineMiles, StaticStore, tokenize, type LatLon, type Listing } from "./static/store";
+import { displayName, haversineMiles, StaticStore, tokenize, type LatLon, type Listing, type NetworkCounts } from "./static/store";
 import type { BboxQueryParams, BboxResponse, LocationDetailResponse, NetworkSummary, SearchMatch } from "./types";
 
 export type { LatLon };
@@ -42,6 +42,11 @@ export class Directory {
     store.setSpecialtyNames(new Map(specs.map((s) => [s.id, s.name])));
   }
 
+  /** Changes when the site is redeployed under an open page. */
+  get version(): string {
+    return this.store.version;
+  }
+
   get releaseDate(): string {
     return this.store.releaseDate;
   }
@@ -52,6 +57,13 @@ export class Directory {
     void this.refData.alignPlans(this.store.version);
     signal.throwIfAborted();
     return resp;
+  }
+
+  /** For ranking plan suggestions by what is in view; null means the view is too wide to count. */
+  async networkCounts(params: BboxQueryParams): Promise<NetworkCounts | null> {
+    const counts = await this.store.networkCounts(params);
+    await this.refData.alignPlans(this.store.version);
+    return counts;
   }
 
   async locationDetail(id: number, near: LatLon | null, signal: AbortSignal): Promise<LocationDetailResponse> {

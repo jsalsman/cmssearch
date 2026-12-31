@@ -16,6 +16,8 @@ export interface PlanSuggestion {
   subtitle: string;
   networkIds: number[];
   kind: "plan" | "network";
+  /** Matching facilities in the current map view, when known. */
+  inView?: number;
 }
 
 async function fetchJsonSafe<T>(url: string, fallback: T): Promise<T> {
@@ -41,6 +43,8 @@ interface PlanOption {
   payer: string;
   type: string;
   networkIds: number[];
+  /** Same for one insurer's plans that cover the same networks, which find the same facilities. */
+  coverage?: string;
 }
 
 /** CMS repeats many plans and networks under one name; combine entries a visitor could not tell apart. */
@@ -57,8 +61,16 @@ function groupByLabel(items: PlanOption[]): PlanOption[] {
   return [...groups.values()];
 }
 
+interface GroupedPlans {
+  from: PlansBundle;
+  plans: PlanOption[];
+  networks: PlanOption[];
+  /** How many plans share each `coverage`. */
+  coverageSizes: Map<string, number>;
+}
+
 export class ReferenceDataStore {
-  private planOptions: { from: PlansBundle; plans: PlanOption[]; networks: PlanOption[] } | null = null;
+  private planOptions: GroupedPlans | null = null;
   private plansReload: Promise<void> | null = null;
   public zctaByZip = new Map<string, ZctaEntry>();
   public zctaList: ZctaEntry[] = [];
@@ -248,21 +260,34 @@ export class ReferenceDataStore {
     return scored.slice(0, limit).map((s) => s.item);
   }
 
-  private groupedPlans(): { plans: PlanOption[]; networks: PlanOption[] } {
+  private groupedPlans(): GroupedPlans {
     if (this.planOptions?.from !== this.plans) {
+      const plans = groupByLabel(this.plans.plans.map((p) => ({ ...p, networkIds: p.network_ids })));
+      const coverageSizes = new Map<string, number>();
+      for (const plan of plans) {
+        if (!plan.payer) continue; // can't tell whether two plans are from the same insurer
+        plan.coverage = `${plan.payer.toLowerCase()}|${[...plan.networkIds].sort((x, y) => x - y).join(",")}`;
+        coverageSizes.set(plan.coverage, (coverageSizes.get(plan.coverage) ?? 0) + 1);
+      }
       this.planOptions = {
         from: this.plans,
-        plans: groupByLabel(this.plans.plans.map((p) => ({ ...p, networkIds: p.network_ids }))),
+        plans,
         networks: groupByLabel(this.plans.networks.map((n) => ({ ...n, type: "", networkIds: [n.id] }))),
+        coverageSizes,
       };
     }
     return this.planOptions;
   }
 
-  searchPlansAndNetworks(query: string, limit = 10): PlanSuggestion[] {
+  /** Best matches for `query`: those with the most facilities in view first, if `countInView` is given. */
+  searchPlansAndNetworks(
+    query: string,
+    countInView: ((networkIds: number[]) => number) | null = null,
+    limit = 10,
+  ): PlanSuggestion[] {
     const options = this.groupedPlans();
     const q = query.trim().toLowerCase();
-    const scored: Array<{ score: number; item: PlanSuggestion }> = [];
+    const scored: Array<{ score: number; coverage?: string; item: PlanSuggestion }> = [];
 
     for (const plan of options.plans) {
       if (plan.networkIds.length === 0) continue;
@@ -278,11 +303,14 @@ export class ReferenceDataStore {
         score = 75;
       }
       if (score > 0) {
+        const others = plan.coverage ? (options.coverageSizes.get(plan.coverage) ?? 1) - 1 : 0;
+        const same = others > 0 ? `same networks as ${others} other plan${others === 1 ? "" : "s"}` : "";
         scored.push({
           score,
+          coverage: plan.coverage,
           item: {
             label: plan.name,
-            subtitle: [plan.payer, plan.type].filter(Boolean).join(" · "),
+            subtitle: [plan.payer, plan.type, same].filter(Boolean).join(" · "),
             networkIds: plan.networkIds,
             kind: "plan",
           },
@@ -313,7 +341,19 @@ export class ReferenceDataStore {
       }
     }
 
-    scored.sort((a, b) => b.score - a.score || a.item.label.localeCompare(b.item.label));
-    return scored.slice(0, limit).map((s) => s.item);
+    if (countInView) for (const { item } of scored) item.inView = countInView(item.networkIds);
+    scored.sort(
+      (a, b) =>
+        (b.item.inView ?? 0) - (a.item.inView ?? 0) || b.score - a.score || a.item.label.localeCompare(b.item.label),
+    );
+    // Of an insurer's plans with the same networks, list only the one that fits the query best
+    const seen = new Set<string>();
+    const distinct = scored.filter(({ coverage }) => {
+      if (!coverage) return true;
+      if (seen.has(coverage)) return false;
+      seen.add(coverage);
+      return true;
+    });
+    return distinct.slice(0, limit).map((s) => s.item);
   }
 }

@@ -8,7 +8,10 @@ import {
   type SpecialtySuggestion,
 } from "./data/reference";
 import { DEFAULT_STATE, readStateFromUrl, urlHasViewport, writeStateToUrl } from "./state/urlState";
-import type { AppFilterState, LocationPin, SearchMatch, ZctaEntry } from "./types";
+import type { NetworkCounts } from "./static/store";
+import type { AppFilterState, BboxQueryParams, LocationPin, SearchMatch, ZctaEntry } from "./types";
+
+const PLAN_COUNTS_WAIT_MS = 400;
 
 interface ComboboxController<T> {
   /** `keepActive` keeps the highlighted option and scroll position when a list is refreshed. */
@@ -365,6 +368,19 @@ async function bootstrap(): Promise<void> {
     resetFiltersBtn.classList.toggle("hidden", !hasAnyFilter);
   }
 
+  function searchParams(bounds: MapBounds): BboxQueryParams {
+    return {
+      ...bounds,
+      specialtyIds: state.specialtyIds,
+      networkIds: state.networkIds,
+      providerType: state.providerType,
+      acceptingNewPatients: state.acceptingOnly,
+      originLat: state.originLat,
+      originLon: state.originLon,
+      radiusMiles: state.radiusMiles,
+    };
+  }
+
   async function refreshBbox(): Promise<void> {
     if (!currentBounds) return;
     if (bboxAbort) {
@@ -377,19 +393,7 @@ async function bootstrap(): Promise<void> {
     resultsSummaryEl.textContent = "Searching map area...";
 
     try {
-      const resp = await directory.search(
-        {
-          ...currentBounds,
-          specialtyIds: state.specialtyIds,
-          networkIds: state.networkIds,
-          providerType: state.providerType,
-          acceptingNewPatients: state.acceptingOnly,
-          originLat: state.originLat,
-          originLon: state.originLon,
-          radiusMiles: state.radiusMiles,
-        },
-        controller.signal,
-      );
+      const resp = await directory.search(searchParams(currentBounds), controller.signal);
       if (controller.signal.aborted || bboxAbort !== controller) return;
 
       latestPins = resp.pins;
@@ -579,18 +583,64 @@ async function bootstrap(): Promise<void> {
     void refreshBbox();
   });
 
-  planInput.addEventListener("focus", () => {
-    planCombo.render(refData.searchPlansAndNetworks(planInput.value), (item) => ({
-      title: item.label,
-      subtitle: item.subtitle,
-    }));
+  let planCounts: { view: string; counts: Promise<NetworkCounts | null> } | null = null;
+  let planRequest = 0;
+
+  /** Facilities in view per network, under the other filters; null if unknown (the view is too wide, or offline). */
+  function networkCountsInView(): Promise<NetworkCounts | null> {
+    if (!currentBounds) return Promise.resolve(null);
+    const params = { ...searchParams(currentBounds), networkIds: [] };
+    const view = `${directory.version}|${JSON.stringify(params)}`;
+    if (planCounts?.view !== view) {
+      const started = { view, counts: directory.networkCounts(params) };
+      started.counts = started.counts.catch(() => {
+        if (planCounts === started) planCounts = null; // try again next time
+        return null;
+      });
+      planCounts = started;
+    }
+    return planCounts.counts;
+  }
+
+  function renderPlans(counts: NetworkCounts | null): void {
+    planCombo.render(refData.searchPlansAndNetworks(planInput.value, counts), (item) => {
+      const n = item.inView;
+      const here =
+        n === undefined
+          ? ""
+          : n === 0
+            ? "None in view"
+            : `${n.toLocaleString("en-US")} ${n === 1 ? "facility" : "facilities"} in view`;
+      return { title: item.label, subtitle: [here, item.subtitle].filter(Boolean).join(" · ") };
+    });
+  }
+
+  async function suggestPlans(): Promise<void> {
+    const request = ++planRequest;
+    const stale = () => request !== planRequest || document.activeElement !== planInput;
+    const pending = networkCountsInView();
+    // The counts are usually quick, so hold a list that is not open yet for a moment rather than reorder it
+    const wait = planCombo.isOpen() ? 0 : PLAN_COUNTS_WAIT_MS;
+    const early = await Promise.race([
+      pending,
+      new Promise<undefined>((resolve) => window.setTimeout(() => resolve(undefined), wait)),
+    ]);
+    if (stale()) return;
+    renderPlans(early ?? null);
+    if (early !== undefined) return;
+    const counts = await pending;
+    // Never move options someone is about to choose
+    if (!counts || stale() || !planCombo.isOpen() || planCombo.isBrowsed() || planDropdown.matches(":hover")) return;
+    renderPlans(counts);
+  }
+
+  planInput.addEventListener("focus", () => void suggestPlans());
+  planInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") planRequest++; // a list still waiting for its counts is dismissed too
   });
   planInput.addEventListener("input", () => {
     planClearBtn.classList.toggle("hidden", !planInput.value && state.networkIds.length === 0);
-    planCombo.render(refData.searchPlansAndNetworks(planInput.value), (item) => ({
-      title: item.label,
-      subtitle: item.subtitle,
-    }));
+    void suggestPlans();
   });
   planClearBtn.addEventListener("click", () => {
     state.planLabel = "";
