@@ -535,6 +535,13 @@ def _ingest_practitioner_roles(con: duckdb.DuckDBPyConnection, path: Path, batch
         org_id = _ref_id(rec.get("organization"))
         loc_ids = [_ref_id(loc) for loc in (rec.get("location") or []) if _ref_id(loc)]
         net_ids = _extract_network_refs(rec)
+        if prac_id and org_id and not loc_ids:
+            # Still says that the organization has this clinician (see solo_orgs)
+            role_buf.append(
+                {"practitioner_id": prac_id, "org_id": org_id, "location_fhir_id": "", "accepting_new_patients": 0}
+            )
+            if len(role_buf) >= batch_size:
+                _flush_arrow(con, "raw_roles", role_buf, role_schema)
         if prac_id and net_ids and not loc_ids:
             # CMS NPD publishes network participation as separate practitioner+network roles with no
             # location; rolled up later to every location where the practitioner practices.
@@ -543,11 +550,6 @@ def _ingest_practitioner_roles(con: duckdb.DuckDBPyConnection, path: Path, batch
             if len(prac_net_buf) >= batch_size:
                 _flush_arrow(con, "raw_prac_networks", prac_net_buf, prac_net_schema)
             continue
-        if prac_id and org_id and not loc_ids:
-            # Still says that the organization has this clinician (see solo_orgs)
-            role_buf.append(
-                {"practitioner_id": prac_id, "org_id": org_id, "location_fhir_id": "", "accepting_new_patients": 0}
-            )
         if not prac_id or not loc_ids:
             continue
 

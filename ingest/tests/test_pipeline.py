@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -473,6 +474,30 @@ def test_individual_listings_are_solo_practices(site_env: Path, tmp_path: Path) 
     assert found["loc-gw-hosp"] == "organization"  # a hospital, even if CMS lists one clinician
     several = duckdb.sql(f"SELECT DISTINCT provider_type FROM '{path}' WHERE practitioner_count <> 1").fetchall()
     assert several == [("organization",)]
+
+
+def test_roles_without_a_location_still_count_for_the_organization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Also when they name networks; and they are written in batches like all other rows."""
+    from ingest import transform
+
+    def role(n: int, **more: Any) -> dict[str, Any]:
+        return {"practitioner": {"reference": f"Practitioner/p{n}"}, "organization": {"reference": "Organization/o"}, **more}
+
+    network = {"url": transform.NETWORK_REF_EXT, "valueReference": {"reference": "Organization/net"}}
+    roles = [role(n) for n in range(6)] + [role(6, extension=[network])]
+    flushed: list[tuple[str, list[dict[str, Any]]]] = []
+
+    def flush(con: Any, table: str, rows: list[dict[str, Any]], schema: Any) -> None:
+        flushed.append((table, list(rows)))
+        rows.clear()
+
+    monkeypatch.setattr(transform, "stream_ndjson_zst", lambda path: iter(roles))
+    monkeypatch.setattr(transform, "_flush_arrow", flush)
+    transform._ingest_practitioner_roles(None, Path("unused"), batch_size=2)
+    batches = [rows for table, rows in flushed if table == "raw_roles"]
+    assert max(len(rows) for rows in batches) == 2
+    assert [r["practitioner_id"] for rows in batches for r in rows] == [f"p{n}" for n in range(7)]
+    assert [r["practitioner_id"] for table, rows in flushed if table == "raw_prac_networks" for r in rows] == ["p6"]
 
 
 def test_insurer_networks_become_one_choice(site_env: Path, tmp_path: Path) -> None:
