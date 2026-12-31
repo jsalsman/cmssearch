@@ -1,8 +1,8 @@
 # CMS Provider Finder (`cmssearch`)
 
-A production-ready **Find a Doctor / Hospital** web application backed by the [CMS National Provider Directory (NPD)](https://directory.cms.gov/downloads) public use files.
+A production-ready **Find a Doctor / Hospital** web application backed by the CMS National Provider Directory (NPD) public use files.
 
-- **Live site**: `https://cmssearch.pages.dev`, static files on Cloudflare Pages (free plan)
+- **Live site**: [`https://cmssearch.pages.dev`](https://cmssearch.pages.dev), static files on Cloudflare Pages (free plan)
 - **Coverage**: about 2.7 million locations nationwide, with organizations, specialties, insurance networks and plans
 - **Ingest**: Google Cloud Run Job (Python 3.12 + DuckDB) that turns each CMS release into about 13,000 JSON files
 - **Clinicians**: rosters and clinician-name search come live from the public [CMS FHIR API](https://directory.cms.gov/fhir)
