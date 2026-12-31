@@ -18,6 +18,8 @@ export interface PlanSuggestion {
   kind: "plan" | "network";
   /** Matching facilities in the current map view, when known. */
   inView?: number;
+  /** Set when this is every network of an insurer. */
+  insurer?: string;
 }
 
 async function fetchJsonSafe<T>(url: string, fallback: T): Promise<T> {
@@ -45,6 +47,7 @@ interface PlanOption {
   networkIds: number[];
   /** Same for one insurer's plans that cover the same networks, which find the same facilities. */
   coverage?: string;
+  insurer?: string;
 }
 
 /** CMS repeats many plans and networks under one name; combine entries a visitor could not tell apart. */
@@ -305,7 +308,20 @@ export class ReferenceDataStore {
       this.planOptions = {
         from: this.plans,
         plans,
-        networks: groupByLabel(this.plans.networks.map((n) => ({ ...n, type: "", networkIds: [n.id] }))),
+        networks: [
+          ...(this.plans.insurers ?? []).map(({ key, name }) => ({
+            name,
+            payer: "",
+            type: "",
+            networkIds: this.plans.networks.filter((n) => n.insurer === key).map((n) => n.id),
+            insurer: key,
+          })),
+          ...groupByLabel(
+            this.plans.networks
+              .filter((n) => !n.coded)
+              .map((n) => ({ name: n.name, payer: n.payer, type: "", networkIds: [n.id] })),
+          ),
+        ],
         coverageSizes,
         unlinked: (this.plans.unlinked ?? []).flatMap(([payer, names]) =>
           names.map((name) => `${name} ${payer}`.toLowerCase()),
@@ -317,6 +333,12 @@ export class ReferenceDataStore {
 
   get hasPlans(): boolean {
     return this.plans.plans.length > 0 || this.plans.networks.length > 0;
+  }
+
+  /** Every network of an insurer named in a shared link. */
+  insurerNetworks(key: string): { label: string; networkIds: number[] } | null {
+    const found = this.groupedPlans().networks.find((n) => n.insurer === key);
+    return found ? { label: found.name, networkIds: found.networkIds } : null;
   }
 
   /**
@@ -366,6 +388,8 @@ export class ReferenceDataStore {
       let score = 68;
       if (!q) {
         score = 40;
+      } else if (net.insurer) {
+        score = 110;
       } else if (net.name.toLowerCase().startsWith(q)) {
         score = 92;
       }
@@ -374,9 +398,14 @@ export class ReferenceDataStore {
         score,
         item: {
           label: net.name,
-          subtitle: net.payer ? `${net.payer} · Network` : "Provider Network",
+          subtitle: net.insurer
+            ? `Any of its ${net.networkIds.length} networks`
+            : net.payer
+              ? `${net.payer} · Network`
+              : "Provider Network",
           networkIds: net.networkIds,
           kind: "network",
+          insurer: net.insurer,
         },
       });
     }

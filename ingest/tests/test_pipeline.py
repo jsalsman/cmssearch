@@ -458,6 +458,52 @@ def test_static_site_files_match_snapshot(site_env: Path, tmp_path: Path, monkey
         assert _undelta(postings) == expected
 
 
+def test_insurer_networks_become_one_choice(site_env: Path, tmp_path: Path) -> None:
+    """Networks CMS lists by code are marked, and a listing in several of an insurer's networks counts once."""
+    import duckdb
+
+    from ingest.static_site import build_static_data, group_insurers
+
+    code = "aetna network plannet-network-" + "0f" * 16
+    kaiser = "kaiser permanente network 03ae730d-dff4-4d58-b028-3f02494c35d6"
+    plans = {
+        "plans": [],
+        "networks": [
+            {"id": 1, "name": code, "payer": ""},
+            {"id": 2, "name": "Los Angeles", "payer": "AETNA BETTER HEALTH OF TEXAS INC."},
+            {"id": 3, "name": kaiser, "payer": ""},
+            {"id": 4, "name": "Aetnaville PPO", "payer": "Other"},
+        ],
+    }
+    grouped = group_insurers(plans)
+    assert grouped["insurers"] == [{"key": "aetna", "name": "Aetna"}, {"key": "kaiser", "name": "Kaiser Permanente"}]
+    assert [(n["payer"], n.get("insurer"), n.get("coded")) for n in grouped["networks"]] == [
+        ("Aetna", "aetna", True),
+        ("Aetna", "aetna", None),
+        ("Kaiser Permanente", "kaiser", True),
+        ("Other", None, None),
+    ]
+
+    assert run_pipeline(parse_args(["--sample", "--skip-pages-deploy"])) == 0
+    state = json.loads((tmp_path / "state" / "state" / "static_site.json").read_text())
+    snapshot = tmp_path / "state" / state["snapshot_prefix"]
+    con = duckdb.connect()
+    locations = [r[0] for r in con.execute(f"SELECT id FROM '{snapshot}/locations.parquet' ORDER BY id").fetchall()]
+    links = [(loc, net) for loc in locations[:6] for net in (1, 2)] + [(locations[7], 2), (locations[8], 4)]
+    con.execute("CREATE TABLE ln (location_id BIGINT, network_id BIGINT)")
+    con.executemany("INSERT INTO ln VALUES (?, ?)", links)
+    con.execute("CREATE TABLE nets (id BIGINT, fhir_id VARCHAR, name VARCHAR, payer_name VARCHAR)")
+    con.executemany("INSERT INTO nets VALUES (?, '', ?, ?)", [(n["id"], n["name"], n["payer"]) for n in plans["networks"]])
+    con.execute(f"COPY ln TO '{snapshot}/location_networks.parquet'")
+    con.execute(f"COPY nets TO '{snapshot}/networks.parquet'")
+    build_static_data(snapshot, tmp_path / "data", "2026-12-02", "h", tile_cap=5)
+
+    def listed(name: str) -> int:
+        return sum(json.loads((tmp_path / "data" / "s" / "nt" / f"{name}.json").read_text())["n"])
+
+    assert (listed("1"), listed("2"), listed("aetna"), listed("kaiser")) == (6, 7, 7, 0)
+
+
 def test_plan_search_leaves_out_networks_without_locations(tmp_path: Path) -> None:
     """A plan or network no location belongs to could only ever return an empty map."""
     import duckdb

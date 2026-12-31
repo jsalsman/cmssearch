@@ -64,7 +64,7 @@ interface TileBox {
   east: number;
 }
 
-const SUPPORTED_FORMAT = 2;
+const SUPPORTED_FORMAT = 3;
 const TILE_CACHE_SIZE = 150;
 /** A view needing more than this is drawn from per-tile counts instead of loading every listing. */
 const MAX_DETAIL_TILES = 32;
@@ -306,7 +306,7 @@ export class StaticStore {
    * Per-tile listing counts for any of the ids (summed, so a listing with two of them counts twice), limited to
    * listings with one of the given row flags.
    */
-  private async tileCounts(folder: "sp" | "nt", ids: number[], flags: number[]): Promise<Map<number, number>> {
+  private async tileCounts(folder: "sp" | "nt", ids: Array<number | string>, flags: number[]): Promise<Map<number, number>> {
     const out = new Map<number, number>();
     const known = ids.map((id) =>
       this.file<{ v: string; t: number[]; n: number[] }>(`${folder}/${id}`).catch((err) => {
@@ -414,7 +414,7 @@ export class StaticStore {
     );
     const [specTiles, netTiles] = await Promise.all([
       specialtyIds.length > 0 ? this.tileCounts("sp", specialtyIds, flags) : null,
-      networkIds.length > 0 ? this.tileCounts("nt", networkIds, flags) : null,
+      networkIds.length > 0 ? this.tileCounts("nt", p.insurer ? [p.insurer] : networkIds, flags) : null,
     ]);
 
     // Upper bound on matches per candidate tile, from the count files alone

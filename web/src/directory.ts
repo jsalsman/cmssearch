@@ -86,20 +86,27 @@ export class Directory {
 
   private networkSummaries(ids: number[]): NetworkSummary[] {
     const wanted = new Set(ids);
-    const summaries = this.refData.plans.networks
-      .filter((n) => wanted.has(n.id))
-      .map((n) => {
-        const plans = this.refData.plans.plans.filter((p) => p.network_ids.includes(n.id));
-        return {
-          id: n.id,
-          name: n.name,
-          payer_name: n.payer,
-          total_plan_count: plans.length,
-          plans: plans.slice(0, PLANS_PER_NETWORK).map((p) => ({ id: p.id, name: p.name, plan_type: p.type })),
-        };
-      });
+    const { networks, plans, insurers = [] } = this.refData.plans;
+    const summarize = (id: number, name: string, payer_name: string, networkIds: number[]): NetworkSummary => {
+      const taking = plans.filter((p) => p.network_ids.some((n) => networkIds.includes(n)));
+      return {
+        id,
+        name,
+        payer_name,
+        total_plan_count: taking.length,
+        plans: taking.slice(0, PLANS_PER_NETWORK).map((p) => ({ id: p.id, name: p.name, plan_type: p.type })),
+      };
+    };
+    const listed = networks.filter((n) => wanted.has(n.id));
+    const summaries = listed.filter((n) => !n.coded).map((n) => summarize(n.id, n.name, n.payer, [n.id]));
+    for (const { key, name } of insurers) {
+      const coded = listed.filter((n) => n.coded && n.insurer === key).map((n) => n.id);
+      if (coded.length === 0) continue;
+      const count = coded.length === 1 ? "1 network" : `${coded.length} networks`;
+      summaries.push(summarize(0, name, `${count} CMS lists only by a code`, coded));
+    }
     // Never report "no networks" just because their names did not load
-    const unnamed = wanted.size - summaries.length;
+    const unnamed = wanted.size - listed.length;
     if (unnamed > 0) {
       const name = `${unnamed} ${summaries.length > 0 ? "more " : ""}${unnamed === 1 ? "network" : "networks"}`;
       summaries.push({ id: 0, name: `${name} (names could not be loaded)`, payer_name: "", total_plan_count: 0, plans: [] });
