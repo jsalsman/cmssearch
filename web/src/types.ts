@@ -51,6 +51,8 @@ export interface PlansBundle {
   release_date: string;
   plans: PlanItem[];
   networks: NetworkItem[];
+  /** Plans CMS lists without any provider, by insurer: [insurer, plan names]. */
+  unlinked?: Array<[string, string[]]>;
   /** Present when the ingest was limited to a region (e.g. one county). */
   region?: RegionView;
   /** Release version, equal to the data files' "v". */

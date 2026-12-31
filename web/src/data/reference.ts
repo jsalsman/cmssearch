@@ -61,12 +61,45 @@ function groupByLabel(items: PlanOption[]): PlanOption[] {
   return [...groups.values()];
 }
 
+const NO_MATCH = 2;
+
+/**
+ * How well lowercase text fits a query: 0 has the phrase, however it is spaced ("united healthcare" and
+ * "UnitedHealthcare"), 1 only has every word somewhere ("anthem ppo"), or NO_MATCH.
+ */
+function planMatcher(q: string): (text: string) => number {
+  const loosely = (phrase: string): ((text: string) => boolean) => {
+    // Letters may be spaced differently, but typed punctuation has to separate them: "medi-cal" is not "medical"
+    const parts = phrase.split(/[^\p{L}\p{N}\s]+/u).flatMap((part) => {
+      const chars = part.match(/[\p{L}\p{N}]/gu);
+      return chars ? [chars.join("[^\\p{L}\\p{N}]*")] : [];
+    });
+    if (parts.length === 0) return () => false;
+    const re = new RegExp(`(?:^|[^\\p{L}\\p{N}])${parts.join("[^\\p{L}\\p{N}]+")}`, "u");
+    return (text) => re.test(text);
+  };
+  const phrase = loosely(q);
+  const words = q.split(/\s+/).map(loosely);
+  return (text) => {
+    if (text.includes(q) || phrase(text)) return 0;
+    return words.length > 1 && words.every((has) => has(text)) ? 1 : NO_MATCH;
+  };
+}
+
 interface GroupedPlans {
   from: PlansBundle;
   plans: PlanOption[];
   networks: PlanOption[];
   /** How many plans share each `coverage`. */
   coverageSizes: Map<string, number>;
+  /** Lowercase names and insurers of the plans that can't be chosen. */
+  unlinked: string[];
+}
+
+export interface PlanSearchResult {
+  items: PlanSuggestion[];
+  /** CMS lists matching plans without saying which providers take them. */
+  unlinked: boolean;
 }
 
 export class ReferenceDataStore {
@@ -274,77 +307,88 @@ export class ReferenceDataStore {
         plans,
         networks: groupByLabel(this.plans.networks.map((n) => ({ ...n, type: "", networkIds: [n.id] }))),
         coverageSizes,
+        unlinked: (this.plans.unlinked ?? []).flatMap(([payer, names]) =>
+          names.map((name) => `${name} ${payer}`.toLowerCase()),
+        ),
       };
     }
     return this.planOptions;
   }
 
-  /** Best matches for `query`: those with the most facilities in view first, if `countInView` is given. */
+  get hasPlans(): boolean {
+    return this.plans.plans.length > 0 || this.plans.networks.length > 0;
+  }
+
+  /**
+   * Suggestions for `query`. Given `countInView`, those with facilities in view come first: phrase matches before
+   * word matches, then the most facilities.
+   */
   searchPlansAndNetworks(
     query: string,
     countInView: ((networkIds: number[]) => number) | null = null,
     limit = 10,
-  ): PlanSuggestion[] {
+  ): PlanSearchResult {
     const options = this.groupedPlans();
     const q = query.trim().toLowerCase();
-    const scored: Array<{ score: number; coverage?: string; item: PlanSuggestion }> = [];
+    const fit = planMatcher(q);
+    const scored: Array<{ fit: number; score: number; coverage?: string; item: PlanSuggestion }> = [];
 
     for (const plan of options.plans) {
       if (plan.networkIds.length === 0) continue;
-      const hay = `${plan.name} ${plan.payer} ${plan.type}`.toLowerCase();
-      let score = 0;
+      const planFit = fit(`${plan.name} ${plan.payer} ${plan.type}`.toLowerCase());
+      if (planFit === NO_MATCH) continue;
+      let score = 75;
       if (!q) {
         score = 60;
       } else if (plan.name.toLowerCase().startsWith(q)) {
         score = 100;
       } else if (plan.payer.toLowerCase().startsWith(q)) {
         score = 90;
-      } else if (hay.includes(q)) {
-        score = 75;
       }
-      if (score > 0) {
-        const others = plan.coverage ? (options.coverageSizes.get(plan.coverage) ?? 1) - 1 : 0;
-        const same = others > 0 ? `same networks as ${others} other plan${others === 1 ? "" : "s"}` : "";
-        scored.push({
-          score,
-          coverage: plan.coverage,
-          item: {
-            label: plan.name,
-            subtitle: [plan.payer, plan.type, same].filter(Boolean).join(" · "),
-            networkIds: plan.networkIds,
-            kind: "plan",
-          },
-        });
-      }
+      const others = plan.coverage ? (options.coverageSizes.get(plan.coverage) ?? 1) - 1 : 0;
+      const same = others > 0 ? `same networks as ${others} other plan${others === 1 ? "" : "s"}` : "";
+      scored.push({
+        fit: planFit,
+        score,
+        coverage: plan.coverage,
+        item: {
+          label: plan.name,
+          subtitle: [plan.payer, plan.type, same].filter(Boolean).join(" · "),
+          networkIds: plan.networkIds,
+          kind: "plan",
+        },
+      });
     }
 
     for (const net of options.networks) {
-      const hay = `${net.name} ${net.payer}`.toLowerCase();
-      let score = 0;
+      const netFit = fit(`${net.name} ${net.payer}`.toLowerCase());
+      if (netFit === NO_MATCH) continue;
+      let score = 68;
       if (!q) {
         score = 40;
       } else if (net.name.toLowerCase().startsWith(q)) {
         score = 92;
-      } else if (hay.includes(q)) {
-        score = 68;
       }
-      if (score > 0) {
-        scored.push({
-          score,
-          item: {
-            label: net.name,
-            subtitle: net.payer ? `${net.payer} · Network` : "Provider Network",
-            networkIds: net.networkIds,
-            kind: "network",
-          },
-        });
-      }
+      scored.push({
+        fit: netFit,
+        score,
+        item: {
+          label: net.name,
+          subtitle: net.payer ? `${net.payer} · Network` : "Provider Network",
+          networkIds: net.networkIds,
+          kind: "network",
+        },
+      });
     }
 
     if (countInView) for (const { item } of scored) item.inView = countInView(item.networkIds);
     scored.sort(
       (a, b) =>
-        (b.item.inView ?? 0) - (a.item.inView ?? 0) || b.score - a.score || a.item.label.localeCompare(b.item.label),
+        Number((b.item.inView ?? 0) > 0) - Number((a.item.inView ?? 0) > 0) ||
+        a.fit - b.fit ||
+        (b.item.inView ?? 0) - (a.item.inView ?? 0) ||
+        b.score - a.score ||
+        a.item.label.localeCompare(b.item.label),
     );
     // Of an insurer's plans with the same networks, list only the one that fits the query best
     const seen = new Set<string>();
@@ -354,6 +398,11 @@ export class ReferenceDataStore {
       seen.add(coverage);
       return true;
     });
-    return distinct.slice(0, limit).map((s) => s.item);
+    // Mention plans that can't be chosen only if they fit as well as the best one that can
+    const bestFit = scored.reduce((best, s) => Math.min(best, s.fit), NO_MATCH - 1);
+    return {
+      items: distinct.slice(0, limit).map((s) => s.item),
+      unlinked: q !== "" && options.unlinked.some((text) => fit(text) <= bestFit),
+    };
   }
 }

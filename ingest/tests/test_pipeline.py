@@ -469,15 +469,19 @@ def test_plan_search_leaves_out_networks_without_locations(tmp_path: Path) -> No
         "release_date": "2026-12-10",
         "networks": [{"id": 10, "name": "Used"}, {"id": 11, "name": "Empty"}],
         "plans": [
-            {"id": 1, "name": "Both", "network_ids": [10, 11]},
-            {"id": 2, "name": "Empty only", "network_ids": [11]},
-            {"id": 3, "name": "None", "network_ids": []},
+            {"id": 1, "name": "Both", "payer": "A", "network_ids": [10, 11]},
+            {"id": 2, "name": "Empty only", "payer": "B", "network_ids": [11]},
+            {"id": 3, "name": "None", "payer": "A", "network_ids": []},
+            {"id": 4, "name": "None", "payer": "A", "network_ids": []},
+            {"id": 5, "name": "Both", "payer": "A", "network_ids": []},
         ],
     }
     kept = drop_empty_networks(plans, tmp_path)
     assert [n["id"] for n in kept["networks"]] == [10]
     assert [(p["id"], p["network_ids"]) for p in kept["plans"]] == [(1, [10])]
     assert kept["release_date"] == "2026-12-10"
+    # The site explains why these can't be chosen; one that can be is not among them
+    assert kept["unlinked"] == [["A", ["None"]], ["B", ["Empty only"]]]
 
 
 def test_preview_branch_and_production_deploy_separately(site_env: Path, monkeypatch) -> None:
