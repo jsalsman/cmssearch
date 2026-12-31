@@ -382,7 +382,8 @@ def test_static_site_files_match_snapshot(site_env: Path, tmp_path: Path, monkey
     assert (site / "index.html").exists() and (site / "data" / "plans.json").exists()
     assert "/data/s/*" in (site / "_headers").read_text()
     # plans.json names the networks in the tiles, so it has to be recognizable as the same release
-    plans_v = json.loads((site / "data" / "plans.json").read_text())["v"]
+    plans = json.loads((site / "data" / "plans.json").read_text())
+    plans_v = plans["v"]
     assert plans_v == json.loads((site / "data" / "static_index.json").read_text())["v"]
 
     # Small tiles exercise the quadtree; every file must agree with the snapshot
@@ -455,6 +456,28 @@ def test_static_site_files_match_snapshot(site_env: Path, tmp_path: Path, monkey
         postings = json.loads((data / f"s/q/{shard}.json").read_text())["t"][token]
         expected = [i for i, r in enumerate(listings) if token in tokenize(f"{r[2]} {r[10]} {r[4]}")]
         assert _undelta(postings) == expected
+
+
+def test_plan_search_leaves_out_networks_without_locations(tmp_path: Path) -> None:
+    """A plan or network no location belongs to could only ever return an empty map."""
+    import duckdb
+
+    from ingest.static_site import drop_empty_networks
+
+    duckdb.sql("SELECT 1 AS location_id, 10 AS network_id").write_parquet(str(tmp_path / "location_networks.parquet"))
+    plans = {
+        "release_date": "2026-12-10",
+        "networks": [{"id": 10, "name": "Used"}, {"id": 11, "name": "Empty"}],
+        "plans": [
+            {"id": 1, "name": "Both", "network_ids": [10, 11]},
+            {"id": 2, "name": "Empty only", "network_ids": [11]},
+            {"id": 3, "name": "None", "network_ids": []},
+        ],
+    }
+    kept = drop_empty_networks(plans, tmp_path)
+    assert [n["id"] for n in kept["networks"]] == [10]
+    assert [(p["id"], p["network_ids"]) for p in kept["plans"]] == [(1, [10])]
+    assert kept["release_date"] == "2026-12-10"
 
 
 def test_preview_branch_and_production_deploy_separately(site_env: Path, monkeypatch) -> None:
