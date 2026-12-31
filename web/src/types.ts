@@ -37,6 +37,10 @@ export interface NetworkItem {
   id: number;
   name: string;
   payer: string;
+  /** Key in PlansBundle.insurers, for insurers offered as one choice. */
+  insurer?: string;
+  /** The name is only an internal code, so the network is not offered by itself. */
+  coded?: boolean;
 }
 
 export interface RegionView {
@@ -53,6 +57,7 @@ export interface PlansBundle {
   networks: NetworkItem[];
   /** Plans CMS lists without any provider, by insurer: [insurer, plan names]. */
   unlinked?: Array<[string, string[]]>;
+  insurers?: Array<{ key: string; name: string }>;
   /** Present when the ingest was limited to a region (e.g. one county). */
   region?: RegionView;
   /** Release version, equal to the data files' "v". */
@@ -93,6 +98,8 @@ export interface BboxQueryParams {
   west: number;
   specialtyIds?: number[];
   networkIds?: number[];
+  /** Set when networkIds are all the networks of this insurer. */
+  insurer?: string;
   providerType?: "all" | "organization" | "individual";
   acceptingNewPatients?: boolean;
   originLat?: number | null;
@@ -197,6 +204,8 @@ export interface AppFilterState {
   specialtyIds: number[];
   planLabel: string;
   networkIds: number[];
+  /** Set when networkIds are all the networks of this insurer; shared links name it instead of listing them. */
+  insurer: string;
   providerType: "all" | "organization" | "individual";
   acceptingOnly: boolean;
   selectedLocationId: number | null;

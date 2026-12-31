@@ -232,6 +232,12 @@ async function bootstrap(): Promise<void> {
   };
   showRelease();
 
+  // A shared link names an insurer rather than listing its networks
+  if (state.insurer) {
+    const known = refData.insurerNetworks(state.insurer);
+    setPlan(known && { ...known, insurer: state.insurer });
+  }
+
   // Region-scoped release (e.g. one county): open on its data unless the URL pins a view
   const region = refData.plans.region;
   if (
@@ -310,6 +316,12 @@ async function bootstrap(): Promise<void> {
     }
   }
 
+  function setPlan(plan: Pick<PlanSuggestion, "label" | "networkIds" | "insurer"> | null): void {
+    state.planLabel = plan?.label ?? "";
+    state.networkIds = plan?.networkIds ?? [];
+    state.insurer = plan?.insurer ?? "";
+  }
+
   function syncControlsFromState(): void {
     if (state.zip) {
       const entry = refData.zctaByZip.get(state.zip);
@@ -344,8 +356,7 @@ async function bootstrap(): Promise<void> {
         ? state.planLabel || `${state.networkIds.length} network(s)`
         : "",
       () => {
-        state.networkIds = [];
-        state.planLabel = "";
+        setPlan(null);
         syncControlsFromState();
         void refreshBbox();
       },
@@ -373,6 +384,7 @@ async function bootstrap(): Promise<void> {
       ...bounds,
       specialtyIds: state.specialtyIds,
       networkIds: state.networkIds,
+      insurer: state.insurer,
       providerType: state.providerType,
       acceptingNewPatients: state.acceptingOnly,
       originLat: state.originLat,
@@ -577,8 +589,7 @@ async function bootstrap(): Promise<void> {
 
   // --- Optional Insurance Plan / Network Typeahead ---
   const planCombo = createCombobox<PlanSuggestion>(planInput, planDropdown, "plan", (item) => {
-    state.planLabel = item.label;
-    state.networkIds = item.networkIds;
+    setPlan(item);
     syncControlsFromState();
     void refreshBbox();
   });
@@ -589,7 +600,7 @@ async function bootstrap(): Promise<void> {
   /** Facilities in view per network, under the other filters; null if unknown (the view is too wide, or offline). */
   function networkCountsInView(): Promise<NetworkCounts | null> {
     if (!currentBounds) return Promise.resolve(null);
-    const params = { ...searchParams(currentBounds), networkIds: [] };
+    const params = { ...searchParams(currentBounds), networkIds: [], insurer: "" };
     const view = `${directory.version}|${JSON.stringify(params)}`;
     if (planCounts?.view !== view) {
       const started = { view, counts: directory.networkCounts(params) };
@@ -661,8 +672,7 @@ async function bootstrap(): Promise<void> {
     void suggestPlans();
   });
   planClearBtn.addEventListener("click", () => {
-    state.planLabel = "";
-    state.networkIds = [];
+    setPlan(null);
     planCombo.close();
     syncControlsFromState();
     void refreshBbox();
@@ -792,8 +802,7 @@ async function bootstrap(): Promise<void> {
     state.radiusMiles = DEFAULT_STATE.radiusMiles;
     state.specialtyLabel = "";
     state.specialtyIds = [];
-    state.planLabel = "";
-    state.networkIds = [];
+    setPlan(null);
     state.providerType = "all";
     state.acceptingOnly = false;
     syncControlsFromState();

@@ -8,9 +8,12 @@ Layout inside the deployed site (all paths under /data):
   s/sp/<specialty_id>.json   tiles holding a specialty and how many listings each has, so a search skips every
                              other tile and a zoomed-out map can show counts without loading any
   s/nt/<network_id>.json     same for an insurance network
+  s/nt/<insurer key>.json    same for all networks of an insurer in INSURERS, counting each listing once;
+                             "ids" has those network ids
   s/q/<prefix>.json          name search postings: token -> delta-coded listing ordinals
   plans.json                 plan and network names, plus the release version "v"; only those with listings.
-                             "unlinked" has the names of the other plans: [[insurer, [plan, ...]], ...]
+                             "unlinked" has the names of the other plans: [[insurer, [plan, ...]], ...].
+                             "insurers" names those in INSURERS; their networks have "insurer" and maybe "coded"
   s/networks.json            network ids addressed by position from s/n files
 
 A row is [id, fhir_id, name, address, city, state, zip, phone, lat, lon, org_name, flags,
@@ -44,7 +47,7 @@ import pyarrow as pa
 logger = logging.getLogger(__name__)
 
 # Bump when the file formats change, so an unchanged CMS release is still rebuilt and redeployed.
-STATIC_FORMAT_VERSION = 2
+STATIC_FORMAT_VERSION = 3
 
 # Snapshot tables this builder reads; the transform exports exactly these.
 SNAPSHOT_TABLES = [
@@ -67,6 +70,23 @@ MAX_FILE_BYTES = 25 * 1024 * 1024
 COMMON_TOKEN_DF = 25_000
 SHARD_SPLIT_BYTES = 600_000
 
+# Insurers whose networks CMS lists under internal codes nobody could choose from, as (key, name, payer, coded name).
+# The site offers all of an insurer's networks as one choice and hides the coded ones. Keys are in shared links.
+INSURERS = [
+    (
+        "aetna",
+        "Aetna",
+        re.compile(r"aetna\b", re.IGNORECASE),
+        re.compile(r"aetna network plannet-network-[0-9a-f]+", re.IGNORECASE),
+    ),
+    (
+        "kaiser",
+        "Kaiser Permanente",
+        re.compile(r"kaiser\b", re.IGNORECASE),
+        re.compile(r"kaiser permanente network [0-9a-f-]{36}", re.IGNORECASE),
+    ),
+]
+
 HEADERS_FILE = """/data/static_index.json
   Cache-Control: no-cache
 /data/s/*
@@ -78,6 +98,15 @@ _FLAGS_SQL = """((CASE WHEN l.provider_type = 'individual' THEN 1 ELSE 0 END)
                      + (CASE WHEN l.accepting_new_patients = 1 THEN 2 ELSE 0 END))"""
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+
+
+def insurer_of(name: str, payer: str) -> tuple[str, str, bool] | None:
+    """(key, insurer name, whether the network's name is only a code) if the network belongs to one of INSURERS."""
+    for key, insurer, payer_re, coded_re in INSURERS:
+        coded = coded_re.fullmatch(name.strip()) is not None
+        if coded or payer_re.match(payer):
+            return key, insurer, coded
+    return None
 
 
 def tokenize(text: str) -> set[str]:
@@ -371,6 +400,22 @@ def build_static_data(
                 pending.discard(int(ref_id))
             for ref_id in sorted(pending):
                 writer.write(f"s/{folder}/{ref_id}.json", {"v": version, "t": [], "n": []})
+
+        # 5. The same for all networks of one insurer; adding up their files would count shared listings repeatedly.
+        by_insurer: dict[str, list[int]] = {}
+        for net_id, name, payer in con.execute(f"SELECT id, name, payer_name FROM {src('networks')} ORDER BY id").fetchall():
+            if found := insurer_of(name or "", payer or ""):
+                by_insurer.setdefault(found[0], []).append(int(net_id))
+        for key, ids in sorted(by_insurer.items()):
+            group = con.execute(
+                f"""
+                SELECT 0, t.tile, t.flags, COUNT(DISTINCT x.location_id)
+                FROM {src("location_networks")} x JOIN loc_tile t ON t.id = x.location_id
+                WHERE x.network_id IN ({",".join(map(str, ids))}) GROUP BY 2, 3 ORDER BY 2, 3
+                """
+            ).fetchall()
+            tiles, per_flag = _flag_counts(group)
+            writer.write(f"s/nt/{key}.json", {"v": version, "ids": ids, "t": _deltas(tiles), "n": per_flag})
     finally:
         con.close()
 
@@ -463,6 +508,19 @@ def drop_empty_networks(plans: dict[str, Any], snapshot_dir: Path) -> dict[str, 
     }
 
 
+def group_insurers(plans: dict[str, Any]) -> dict[str, Any]:
+    """Mark the networks of INSURERS, and replace the arbitrary subsidiary CMS lists as their payer."""
+    names: dict[str, str] = {}
+    networks = []
+    for net in plans["networks"]:
+        if found := insurer_of(net["name"], net["payer"]):
+            key, insurer, coded = found
+            names[key] = insurer
+            net = {**net, "payer": insurer, "insurer": key, **({"coded": True} if coded else {})}
+        networks.append(net)
+    return {**plans, "networks": networks, "insurers": [{"key": k, "name": n} for k, n in sorted(names.items())]}
+
+
 def build_static_dist(web_dist_dir: Path, plans_json: Path, out_dir: Path, **build_kwargs: Any) -> dict[str, Any]:
     """Assemble the complete deployable site: the built SPA, plans.json, static data and cache headers."""
     if not (web_dist_dir / "index.html").exists():
@@ -477,6 +535,7 @@ def build_static_dist(web_dist_dir: Path, plans_json: Path, out_dir: Path, **bui
     if plans_json.exists():
         # Same release version as the tiles, so the SPA can tell when its copy is out of date
         plans = drop_empty_networks(json.loads(plans_json.read_text(encoding="utf-8")), build_kwargs["snapshot_dir"])
+        plans = group_insurers(plans)
         (data_dir / "plans.json").write_bytes(_dumps({**plans, "v": summary["version"]}))
     summary["zip_places_filled"] = fill_zip_places(data_dir / "zcta.json", build_kwargs["snapshot_dir"])
     (out_dir / "_headers").write_text(HEADERS_FILE, encoding="utf-8")

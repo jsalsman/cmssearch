@@ -13,6 +13,7 @@ export const DEFAULT_STATE: AppFilterState = {
   specialtyIds: [],
   planLabel: "",
   networkIds: [],
+  insurer: "",
   providerType: "all",
   acceptingOnly: false,
   selectedLocationId: null,
@@ -77,6 +78,7 @@ export function readStateFromUrl(): AppFilterState {
     specialtyIds: parseIntList(qs.get("specialty_ids")),
     planLabel: (qs.get("plan") ?? "").trim(),
     networkIds: parseIntList(qs.get("network_ids")),
+    insurer: (qs.get("insurer") ?? "").trim(),
     providerType,
     acceptingOnly: qs.get("accepting") === "1",
     selectedLocationId: locId !== null && Number.isSafeInteger(locId) ? locId : null,
@@ -100,7 +102,9 @@ export function writeStateToUrl(state: AppFilterState): void {
     qs.set("specialty_ids", state.specialtyIds.join(","));
     if (state.specialtyLabel) qs.set("spec", state.specialtyLabel);
   }
-  if (state.networkIds.length > 0) {
+  if (state.insurer) {
+    qs.set("insurer", state.insurer);
+  } else if (state.networkIds.length > 0) {
     qs.set("network_ids", state.networkIds.join(","));
     if (state.planLabel) qs.set("plan", state.planLabel);
   }
