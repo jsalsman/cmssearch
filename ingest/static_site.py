@@ -9,7 +9,8 @@ Layout inside the deployed site (all paths under /data):
                              other tile and a zoomed-out map can show counts without loading any
   s/nt/<network_id>.json     same for an insurance network
   s/q/<prefix>.json          name search postings: token -> delta-coded listing ordinals
-  plans.json                 plan and network names, plus the release version "v"; only those with listings
+  plans.json                 plan and network names, plus the release version "v"; only those with listings.
+                             "unlinked" has the names of the other plans: [[insurer, [plan, ...]], ...]
   s/networks.json            network ids addressed by position from s/n files
 
 A row is [id, fhir_id, name, address, city, state, zip, phone, lat, lon, org_name, flags,
@@ -438,7 +439,10 @@ def fill_zip_places(zcta_json: Path, snapshot_dir: Path) -> int:
 
 
 def drop_empty_networks(plans: dict[str, Any], snapshot_dir: Path) -> dict[str, Any]:
-    """Leave out networks no location belongs to, and plans left without a network: a search can't find anything."""
+    """Leave out networks no location belongs to, and plans left without a network: a search can't find anything.
+
+    The names of those plans are kept as "unlinked", so the site can say why choosing them is not possible.
+    """
     con = duckdb.connect(":memory:")
     try:
         path = (snapshot_dir / "location_networks.parquet").as_posix()
@@ -446,9 +450,15 @@ def drop_empty_networks(plans: dict[str, Any], snapshot_dir: Path) -> dict[str, 
     finally:
         con.close()
     kept = [{**p, "network_ids": [n for n in p["network_ids"] if n in used]} for p in plans["plans"]]
+    linked = {(p["payer"], p["name"]) for p in kept if p["network_ids"]}
+    unlinked: dict[str, set[str]] = {}
+    for p in kept:
+        if (p["payer"], p["name"]) not in linked:
+            unlinked.setdefault(p["payer"], set()).add(p["name"])
     return {
         **plans,
         "plans": [p for p in kept if p["network_ids"]],
+        "unlinked": [[payer, sorted(names)] for payer, names in sorted(unlinked.items())],
         "networks": [n for n in plans["networks"] if n["id"] in used],
     }
 

@@ -603,7 +603,19 @@ async function bootstrap(): Promise<void> {
   }
 
   function renderPlans(counts: NetworkCounts | null): void {
-    planCombo.render(refData.searchPlansAndNetworks(planInput.value, counts), (item) => {
+    const query = planInput.value.trim();
+    const { items, unlinked } = refData.searchPlansAndNetworks(query, counts);
+    if (items.length === 0) {
+      planCombo.renderEmpty(
+        !refData.hasPlans
+          ? "The plan list could not be loaded. Please reload the page."
+          : unlinked
+            ? `CMS lists plans matching "${query}", but not which providers take them. Ask the insurer or the provider.`
+            : `No plan or network on this site matches "${query}".`,
+      );
+      return;
+    }
+    planCombo.render(items, (item) => {
       const n = item.inView;
       const here =
         n === undefined
@@ -613,6 +625,12 @@ async function bootstrap(): Promise<void> {
             : `${n.toLocaleString("en-US")} ${n === 1 ? "facility" : "facilities"} in view`;
       return { title: item.label, subtitle: [here, item.subtitle].filter(Boolean).join(" · ") };
     });
+    if (unlinked) {
+      const note = document.createElement("div");
+      note.className = "dropdown-note";
+      note.textContent = `CMS lists other plans matching "${query}", but not which providers take them.`;
+      planDropdown.appendChild(note);
+    }
   }
 
   async function suggestPlans(): Promise<void> {
