@@ -36,7 +36,29 @@ function isPlansBundle(raw: PlansBundle | null): boolean {
   return Array.isArray(raw?.plans) && Array.isArray(raw?.networks);
 }
 
+interface PlanOption {
+  name: string;
+  payer: string;
+  type: string;
+  networkIds: number[];
+}
+
+/** CMS repeats many plans and networks under one name; combine entries a visitor could not tell apart. */
+function groupByLabel(items: PlanOption[]): PlanOption[] {
+  const groups = new Map<string, PlanOption>();
+  for (const item of items) {
+    const key = [item.name, item.payer, item.type]
+      .map((s) => s.toLowerCase().replace(/\s+/g, " ").trim())
+      .join("|");
+    const group = groups.get(key);
+    if (group) group.networkIds = [...new Set([...group.networkIds, ...item.networkIds])];
+    else groups.set(key, { ...item });
+  }
+  return [...groups.values()];
+}
+
 export class ReferenceDataStore {
+  private planOptions: { from: PlansBundle; plans: PlanOption[]; networks: PlanOption[] } | null = null;
   private plansReload: Promise<void> | null = null;
   public zctaByZip = new Map<string, ZctaEntry>();
   public zctaList: ZctaEntry[] = [];
@@ -226,12 +248,24 @@ export class ReferenceDataStore {
     return scored.slice(0, limit).map((s) => s.item);
   }
 
+  private groupedPlans(): { plans: PlanOption[]; networks: PlanOption[] } {
+    if (this.planOptions?.from !== this.plans) {
+      this.planOptions = {
+        from: this.plans,
+        plans: groupByLabel(this.plans.plans.map((p) => ({ ...p, networkIds: p.network_ids }))),
+        networks: groupByLabel(this.plans.networks.map((n) => ({ ...n, type: "", networkIds: [n.id] }))),
+      };
+    }
+    return this.planOptions;
+  }
+
   searchPlansAndNetworks(query: string, limit = 10): PlanSuggestion[] {
+    const options = this.groupedPlans();
     const q = query.trim().toLowerCase();
     const scored: Array<{ score: number; item: PlanSuggestion }> = [];
 
-    for (const plan of this.plans.plans) {
-      if (plan.network_ids.length === 0) continue;
+    for (const plan of options.plans) {
+      if (plan.networkIds.length === 0) continue;
       const hay = `${plan.name} ${plan.payer} ${plan.type}`.toLowerCase();
       let score = 0;
       if (!q) {
@@ -249,14 +283,14 @@ export class ReferenceDataStore {
           item: {
             label: plan.name,
             subtitle: [plan.payer, plan.type].filter(Boolean).join(" · "),
-            networkIds: plan.network_ids,
+            networkIds: plan.networkIds,
             kind: "plan",
           },
         });
       }
     }
 
-    for (const net of this.plans.networks) {
+    for (const net of options.networks) {
       const hay = `${net.name} ${net.payer}`.toLowerCase();
       let score = 0;
       if (!q) {
@@ -272,7 +306,7 @@ export class ReferenceDataStore {
           item: {
             label: net.name,
             subtitle: net.payer ? `${net.payer} · Network` : "Provider Network",
-            networkIds: [net.id],
+            networkIds: net.networkIds,
             kind: "network",
           },
         });
