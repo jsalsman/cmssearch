@@ -81,6 +81,12 @@ def _extract_nucc_codes(codeable_concepts: Any) -> list[str]:
     return codes
 
 
+# Words in an organization's name that rule out a solo practice, even if CMS lists only one clinician for it.
+NOT_A_SOLO_PRACTICE = (
+    r"\b(PHARMAC[A-Z]*|FARMACIA|DRUGS?|HOSPITALS?|HOSPICE|MEDICAL CENTER|SURGERY CENTER|AMBULANCE|FIRE DEP[A-Z]*)\b"
+)
+
+
 def _extract_accepting_new_patients(rec: dict[str, Any]) -> int:
     for ext in rec.get("extension") or []:
         if not isinstance(ext, dict):
@@ -536,6 +542,11 @@ def _ingest_practitioner_roles(con: duckdb.DuckDBPyConnection, path: Path, batch
             if len(prac_net_buf) >= batch_size:
                 _flush_arrow(con, "raw_prac_networks", prac_net_buf, prac_net_schema)
             continue
+        if prac_id and org_id and not loc_ids:
+            # Still says that the organization has this clinician (see solo_orgs)
+            role_buf.append(
+                {"practitioner_id": prac_id, "org_id": org_id, "location_fhir_id": "", "accepting_new_patients": 0}
+            )
         if not prac_id or not loc_ids:
             continue
 
@@ -850,7 +861,7 @@ def run_transform(
             WITH fallback_orgs AS (
                 SELECT location_fhir_id, FIRST(org_id ORDER BY org_id) AS fallback_org_id
                 FROM (
-                    SELECT location_fhir_id, org_id FROM raw_roles WHERE org_id <> ''
+                    SELECT location_fhir_id, org_id FROM raw_roles WHERE org_id <> '' AND location_fhir_id <> ''
                     UNION ALL
                     SELECT location_fhir_id, org_id FROM raw_services WHERE org_id <> ''
                 )
@@ -896,6 +907,38 @@ def run_transform(
             """
             CREATE TABLE practitioners AS SELECT DISTINCT id FROM raw_practitioners;
             DROP TABLE raw_practitioners;
+            """
+        )
+
+        # Organizations that are one clinician's practice. CMS files nearly every clinician under an organization, solo
+        # practices included, so the organization has to have exactly one clinician in all. Chains often register each
+        # store separately, so organizations sharing a name in a state count as one.
+        con.execute(
+            f"""
+            CREATE TABLE solo_orgs AS
+            WITH org_clinicians AS (
+                SELECT DISTINCT org_id, practitioner_id FROM raw_roles WHERE org_id <> ''
+            ),
+            one_clinician AS (
+                SELECT org_id FROM org_clinicians GROUP BY org_id HAVING COUNT(*) = 1
+            ),
+            names AS (
+                SELECT id AS org_id, UPPER(REGEXP_REPLACE(name, '[^A-Za-z0-9]+', ' ', 'g')) AS org_name
+                FROM organizations
+            ),
+            solo_names AS (
+                SELECT n.org_name, l.state
+                FROM raw_roles r
+                JOIN valid_locations l ON l.fhir_id = r.location_fhir_id
+                JOIN names n ON n.org_id = r.org_id
+                GROUP BY n.org_name, l.state
+                HAVING COUNT(DISTINCT r.practitioner_id) = 1
+            )
+            SELECT n.org_id, s.state
+            FROM names n
+            JOIN one_clinician USING (org_id)
+            JOIN solo_names s USING (org_name)
+            WHERE NOT REGEXP_MATCHES(n.org_name, '{NOT_A_SOLO_PRACTICE}');
             """
         )
 
@@ -1007,9 +1050,13 @@ def run_transform(
                 l.lon,
                 l.org_id,
                 CASE
-                    WHEN COALESCE(o.type, '') = 'bus' AND COALESCE(st.practitioner_count, 0) <= 1
-                        THEN 'individual'
-                    WHEN l.org_id IS NULL AND COALESCE(st.practitioner_count, 0) = 1
+                    WHEN COALESCE(st.practitioner_count, 0) = 1
+                        AND (l.org_id IS NULL OR so.org_id IS NOT NULL)
+                        AND l.id NOT IN (
+                            SELECT ls.location_id FROM location_specialties ls
+                            JOIN specialties s ON s.id = ls.specialty_id
+                            WHERE s.nucc_code LIKE '3336%' OR s.nucc_code LIKE '1835%' -- pharmacies, pharmacists
+                        )
                         THEN 'individual'
                     ELSE 'organization'
                 END AS provider_type,
@@ -1017,10 +1064,11 @@ def run_transform(
                 CAST(COALESCE(st.practitioner_count, 0) AS INTEGER) AS practitioner_count,
                 COALESCE(ps.primary_specialty, '') AS primary_specialty
             FROM valid_locations l
-            LEFT JOIN organizations o ON o.id = l.org_id
+            LEFT JOIN solo_orgs so ON so.org_id = l.org_id AND so.state = l.state
             LEFT JOIN lp_stats st ON st.location_id = l.id
             LEFT JOIN primary_spec ps ON ps.location_id = l.id;
             DROP TABLE valid_locations;
+            DROP TABLE solo_orgs;
             """
         )
 

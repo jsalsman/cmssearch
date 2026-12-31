@@ -195,6 +195,7 @@ async function bootstrap(): Promise<void> {
   const planInput = document.getElementById("plan-input") as HTMLInputElement;
   const planClearBtn = document.getElementById("plan-clear-btn") as HTMLButtonElement;
   const planDropdown = document.getElementById("plan-dropdown") as HTMLElement;
+  const planNote = document.getElementById("plan-note") as HTMLElement;
   const planChipRow = document.getElementById("plan-chip-row") as HTMLElement;
 
   const nameInput = document.getElementById("name-search-input") as HTMLInputElement;
@@ -361,6 +362,9 @@ async function bootstrap(): Promise<void> {
         void refreshBbox();
       },
     );
+
+    planNote.textContent = refData.insurerNote(state.insurer);
+    planNote.classList.toggle("hidden", !planNote.textContent);
 
     for (const btn of segButtons) {
       const active = btn.dataset.providerType === state.providerType;
