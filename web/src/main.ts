@@ -590,7 +590,7 @@ async function bootstrap(): Promise<void> {
   function networkCountsInView(): Promise<NetworkCounts | null> {
     if (!currentBounds) return Promise.resolve(null);
     const params = { ...searchParams(currentBounds), networkIds: [] };
-    const view = JSON.stringify(params);
+    const view = `${directory.version}|${JSON.stringify(params)}`;
     if (planCounts?.view !== view) {
       const started = { view, counts: directory.networkCounts(params) };
       started.counts = started.counts.catch(() => {
@@ -635,6 +635,9 @@ async function bootstrap(): Promise<void> {
   }
 
   planInput.addEventListener("focus", () => void suggestPlans());
+  planInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") planRequest++; // a list still waiting for its counts is dismissed too
+  });
   planInput.addEventListener("input", () => {
     planClearBtn.classList.toggle("hidden", !planInput.value && state.networkIds.length === 0);
     void suggestPlans();
