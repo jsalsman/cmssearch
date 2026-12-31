@@ -4,7 +4,7 @@
  */
 import type { ReferenceDataStore } from "./data/reference";
 import { fetchRoster, searchClinicians, wordsMatched, type ClinicianPlace, type RosterPage } from "./static/cmsApi";
-import { displayName, haversineMiles, StaticStore, tokenize, type LatLon, type Listing } from "./static/store";
+import { displayName, haversineMiles, StaticStore, tokenize, type LatLon, type Listing, type NetworkCounts } from "./static/store";
 import type { BboxQueryParams, BboxResponse, LocationDetailResponse, NetworkSummary, SearchMatch } from "./types";
 
 export type { LatLon };
@@ -52,6 +52,11 @@ export class Directory {
     void this.refData.alignPlans(this.store.version);
     signal.throwIfAborted();
     return resp;
+  }
+
+  /** For ranking plan suggestions by what is in view; null means the view is too wide to count. */
+  networkCounts(params: BboxQueryParams): Promise<NetworkCounts | null> {
+    return this.store.networkCounts(params);
   }
 
   async locationDetail(id: number, near: LatLon | null, signal: AbortSignal): Promise<LocationDetailResponse> {

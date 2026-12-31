@@ -75,6 +75,9 @@ const WIDE_LIST_TILES = 12;
 const NAME_SEARCH_TILES = 16;
 const MAX_READ_ATTEMPTS = 4;
 
+/** Listings in view that belong to at least one of these networks. */
+export type NetworkCounts = (networkIds: number[]) => number;
+
 /** Thrown when files from two different releases are mixed, i.e. the site was redeployed under this page. */
 class StaleDataError extends Error {}
 
@@ -352,7 +355,45 @@ export class StaticStore {
     return this.fresh(() => this.searchOnce(params));
   }
 
-  private async searchOnce(p: BboxQueryParams): Promise<BboxResponse> {
+  /** How many listings a search would find for any set of networks, or null if the view is too wide to load. */
+  networkCounts(params: BboxQueryParams): Promise<NetworkCounts | null> {
+    return this.fresh(async () => {
+      const view = await this.viewFor({ ...params, networkIds: [] });
+      if (!view.small) return null;
+      const [{ ids }, tiles, networks] = await Promise.all([
+        this.file<{ v: string; ids: number[] }>("networks"),
+        Promise.all(view.candidates.map((i) => this.tile(i))),
+        Promise.all(view.candidates.map((i) => this.tileNetworks(i))),
+      ]);
+      // Listings with identical networks are counted together, so one in several networks still counts once
+      const sizes: number[] = [];
+      const groupsOf = new Map<number, number[]>();
+      networks.forEach(({ sets, rows }, t) => {
+        const found = new Array<number>(sets.length).fill(0);
+        tiles[t].listings.forEach((l, row) => {
+          if (view.milesIfMatch(l) !== null) found[rows[row]]++;
+        });
+        sets.forEach((set, k) => {
+          if (found[k] === 0) return;
+          const group = sizes.push(found[k]) - 1;
+          for (const n of set) {
+            const groups = groupsOf.get(ids[n]);
+            if (groups) groups.push(group);
+            else groupsOf.set(ids[n], [group]);
+          }
+        });
+      });
+      return (networkIds) => {
+        const groups = new Set(networkIds.flatMap((id) => groupsOf.get(id) ?? []));
+        let total = 0;
+        for (const g of groups) total += sizes[g];
+        return total;
+      };
+    });
+  }
+
+  /** The tiles a search has to look at, and its test for one listing (all filters except networks). */
+  private async viewFor(p: BboxQueryParams) {
     const specialtyIds = p.specialtyIds ?? [];
     const networkIds = p.networkIds ?? [];
     const origin: LatLon | null =
@@ -394,6 +435,26 @@ export class StaticStore {
     const inView = (l: Listing) =>
       l.lat <= p.north && l.lat >= p.south && ranges.some(([w, e]) => l.lon >= w && l.lon <= e);
 
+    /** Miles from the origin or map center, or null if the listing is not a match. */
+    const milesIfMatch = (l: Listing): number | null => {
+      if (!inView(l)) return null;
+      if (p.providerType && p.providerType !== "all" && l.provider_type !== p.providerType) return null;
+      if (p.acceptingNewPatients && !l.accepting_new_patients) return null;
+      if (wantedSpecs.size > 0 && !l.specialty_ids.some((id) => wantedSpecs.has(id))) return null;
+      const miles = haversineMiles(center.lat, center.lon, l.lat, l.lon);
+      return miles > radius ? null : miles;
+    };
+
+    const candidates = [...upTo.keys()];
+    const rows = candidates.reduce((sum, i) => sum + this.index.counts[i], 0);
+    const small = candidates.length <= MAX_DETAIL_TILES && (rows <= MAX_DETAIL_ROWS || candidates.length <= 4);
+    return { origin, center, ranges, upTo, candidates, small, wantedSpecs, milesIfMatch };
+  }
+
+  private async searchOnce(p: BboxQueryParams): Promise<BboxResponse> {
+    const networkIds = p.networkIds ?? [];
+    const { origin, center, ranges, upTo, candidates, small, wantedSpecs, milesIfMatch } = await this.viewFor(p);
+
     /** Matches in these tiles, nearest first within each group; the first `withCare` have care information. */
     const collect = async (tileIds: number[]): Promise<{ pins: LocationPin[]; withCare: number }> => {
       const [loaded, takesNetwork] = await Promise.all([
@@ -405,13 +466,8 @@ export class StaticStore {
         const { listings } = loaded[t];
         for (let row = 0; row < listings.length; row++) {
           const l = listings[row];
-          if (!inView(l)) continue;
-          if (p.providerType && p.providerType !== "all" && l.provider_type !== p.providerType) continue;
-          if (p.acceptingNewPatients && !l.accepting_new_patients) continue;
-          if (wantedSpecs.size > 0 && !l.specialty_ids.some((id) => wantedSpecs.has(id))) continue;
-          if (takesNetwork && !takesNetwork[t](row)) continue;
-          const miles = haversineMiles(center.lat, center.lon, l.lat, l.lon);
-          if (miles > radius) continue;
+          const miles = milesIfMatch(l);
+          if (miles === null || (takesNetwork && !takesNetwork[t](row))) continue;
           // Name the specialty that was searched for, not just the location's first one
           const matched = l.specialty_ids.find((id) => wantedSpecs.has(id));
           const shown = matched
@@ -433,9 +489,7 @@ export class StaticStore {
       limit: LIST_LIMIT,
       release_date: this.index.release_date,
     };
-    const candidates = [...upTo.keys()];
-    const rows = candidates.reduce((sum, i) => sum + this.index.counts[i], 0);
-    if (candidates.length <= MAX_DETAIL_TILES && (rows <= MAX_DETAIL_ROWS || candidates.length <= 4)) {
+    if (small) {
       const { pins, withCare } = await collect(candidates);
       return { ...base, pins, with_care_info: withCare, count: pins.length, truncated: pins.length > LIST_LIMIT };
     }
