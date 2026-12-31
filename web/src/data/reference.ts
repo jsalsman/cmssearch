@@ -340,7 +340,8 @@ export class ReferenceDataStore {
   /** A warning for an insurer CMS has next to no facilities for, such as Kaiser Permanente; "" for others. */
   insurerNote(key: string): string {
     const insurer = this.plans.insurers?.find((i) => i.key === key);
-    if (!insurer || insurer.facilities >= FEW_FACILITIES) return "";
+    // A site limited to a region has only that region's count
+    if (!insurer || this.plans.region || insurer.facilities >= FEW_FACILITIES) return "";
     const n = insurer.facilities.toLocaleString("en-US");
     return `CMS lists only ${n} ${insurer.name} facilities nationwide, so most may be missing here. Check with ${insurer.name}.`;
   }
