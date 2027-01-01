@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -458,6 +459,47 @@ def test_static_site_files_match_snapshot(site_env: Path, tmp_path: Path, monkey
         assert _undelta(postings) == expected
 
 
+def test_individual_listings_are_solo_practices(site_env: Path, tmp_path: Path) -> None:
+    """One clinician at the location is not enough: the organization has to have only that one as well."""
+    import duckdb
+
+    assert run_pipeline(parse_args(["--sample", "--skip-pages-deploy"])) == 0
+    state = json.loads((tmp_path / "state" / "state" / "static_site.json").read_text())
+    path = tmp_path / "state" / state["snapshot_prefix"] / "locations.parquet"
+    found = dict(duckdb.sql(f"SELECT fhir_id, provider_type FROM '{path}' WHERE practitioner_count = 1").fetchall())
+    assert found["loc-austin-derm"] == "individual"
+    assert found["loc-chelsea-bh"] == found["loc-brookline-bh"] == "individual"  # one clinician with two offices
+    assert found["loc-nyu-tisch"] == "organization"  # has another clinician, listed without a location
+    assert found["loc-seattle-urgent"] == "organization"  # same name as another organization in the state
+    assert found["loc-gw-hosp"] == "organization"  # a hospital, even if CMS lists one clinician
+    several = duckdb.sql(f"SELECT DISTINCT provider_type FROM '{path}' WHERE practitioner_count <> 1").fetchall()
+    assert several == [("organization",)]
+
+
+def test_roles_without_a_location_still_count_for_the_organization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Also when they name networks; and they are written in batches like all other rows."""
+    from ingest import transform
+
+    def role(n: int, **more: Any) -> dict[str, Any]:
+        return {"practitioner": {"reference": f"Practitioner/p{n}"}, "organization": {"reference": "Organization/o"}, **more}
+
+    network = {"url": transform.NETWORK_REF_EXT, "valueReference": {"reference": "Organization/net"}}
+    roles = [role(n) for n in range(6)] + [role(6, extension=[network])]
+    flushed: list[tuple[str, list[dict[str, Any]]]] = []
+
+    def flush(con: Any, table: str, rows: list[dict[str, Any]], schema: Any) -> None:
+        flushed.append((table, list(rows)))
+        rows.clear()
+
+    monkeypatch.setattr(transform, "stream_ndjson_zst", lambda path: iter(roles))
+    monkeypatch.setattr(transform, "_flush_arrow", flush)
+    transform._ingest_practitioner_roles(None, Path("unused"), batch_size=2)
+    batches = [rows for table, rows in flushed if table == "raw_roles"]
+    assert max(len(rows) for rows in batches) == 2
+    assert [r["practitioner_id"] for rows in batches for r in rows] == [f"p{n}" for n in range(7)]
+    assert [r["practitioner_id"] for table, rows in flushed if table == "raw_prac_networks" for r in rows] == ["p6"]
+
+
 def test_insurer_networks_become_one_choice(site_env: Path, tmp_path: Path) -> None:
     """Networks CMS lists by code are marked, and a listing in several of an insurer's networks counts once."""
     import duckdb
@@ -473,17 +515,11 @@ def test_insurer_networks_become_one_choice(site_env: Path, tmp_path: Path) -> N
             {"id": 2, "name": "Los Angeles", "payer": "AETNA BETTER HEALTH OF TEXAS INC."},
             {"id": 3, "name": kaiser, "payer": ""},
             {"id": 4, "name": "Aetnaville PPO", "payer": "Other"},
+            {"id": 5, "name": "Independence PPO Medicare", "payer": "QCC INSURANCE COMPANY"},
+            {"id": 6, "name": "Amerihealth HMO Medicare", "payer": ""},
+            {"id": 7, "name": "Network FLDS6378", "payer": "AMERIHEALTH CARITAS FLORIDA, INC."},
         ],
     }
-    grouped = group_insurers(plans)
-    assert grouped["insurers"] == [{"key": "aetna", "name": "Aetna"}, {"key": "kaiser", "name": "Kaiser Permanente"}]
-    assert [(n["payer"], n.get("insurer"), n.get("coded")) for n in grouped["networks"]] == [
-        ("Aetna", "aetna", True),
-        ("Aetna", "aetna", None),
-        ("Kaiser Permanente", "kaiser", True),
-        ("Other", None, None),
-    ]
-
     assert run_pipeline(parse_args(["--sample", "--skip-pages-deploy"])) == 0
     state = json.loads((tmp_path / "state" / "state" / "static_site.json").read_text())
     snapshot = tmp_path / "state" / state["snapshot_prefix"]
@@ -503,6 +539,23 @@ def test_insurer_networks_become_one_choice(site_env: Path, tmp_path: Path) -> N
 
     assert (listed("1"), listed("2"), listed("aetna"), listed("kaiser")) == (6, 7, 7, 0)
     assert json.loads((tmp_path / "data" / "s" / "nt" / "aetna.json").read_text())["ids"] == [1, 2]
+
+    grouped = group_insurers(plans, tmp_path / "data")
+    assert [(i["key"], i["name"], i["facilities"]) for i in grouped["insurers"]] == [
+        ("aetna", "Aetna", 7),
+        ("amerihealth", "AmeriHealth", 0),
+        ("independence", "Independence Blue Cross", 0),
+        ("kaiser", "Kaiser Permanente", 0),
+    ]
+    assert [(n["payer"], n.get("insurer"), n.get("coded")) for n in grouped["networks"]] == [
+        ("Aetna", "aetna", True),
+        ("Aetna", "aetna", None),
+        ("Kaiser Permanente", "kaiser", True),
+        ("Other", None, None),
+        ("Independence Blue Cross", "independence", None),
+        ("AmeriHealth", "amerihealth", None),
+        ("AMERIHEALTH CARITAS FLORIDA, INC.", None, None),  # a different company
+    ]
 
 
 def test_plan_search_leaves_out_networks_without_locations(tmp_path: Path) -> None:

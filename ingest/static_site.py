@@ -49,6 +49,9 @@ logger = logging.getLogger(__name__)
 # Bump when the file formats change, so an unchanged CMS release is still rebuilt and redeployed.
 STATIC_FORMAT_VERSION = 3
 
+# Bump when the transform puts different data in the snapshot, so an unchanged CMS release is processed again.
+SNAPSHOT_VERSION = 2
+
 # Snapshot tables this builder reads; the transform exports exactly these.
 SNAPSHOT_TABLES = [
     "organizations",
@@ -70,21 +73,35 @@ MAX_FILE_BYTES = 25 * 1024 * 1024
 COMMON_TOKEN_DF = 25_000
 SHARD_SPLIT_BYTES = 600_000
 
-# Insurers whose networks CMS lists under internal codes nobody could choose from, as (key, name, payer, coded name).
+# Insurers whose networks CMS lists under internal codes nobody could choose from: key, name, payers (or the start of
+# the network's name if CMS gives no payer), and what a coded network name looks like.
 # The site offers all of an insurer's networks as one choice and hides the coded ones. Keys are in shared links.
 INSURERS = [
-    (
-        "aetna",
-        "Aetna",
-        re.compile(r"aetna\b", re.IGNORECASE),
-        re.compile(r"aetna network plannet-network-[0-9a-f]+", re.IGNORECASE),
-    ),
-    (
-        "kaiser",
-        "Kaiser Permanente",
-        re.compile(r"kaiser\b", re.IGNORECASE),
-        re.compile(r"kaiser permanente network [0-9a-f-]{36}", re.IGNORECASE),
-    ),
+    (key, name, re.compile(payers, re.IGNORECASE), re.compile(coded, re.IGNORECASE))
+    for key, name, payers, coded in (
+        ("aetna", "Aetna", r"aetna\b", r"aetna network plannet-network-[0-9a-f]+"),
+        ("kaiser", "Kaiser Permanente", r"kaiser\b", r"kaiser permanente network [0-9a-f-]{36}"),
+        (
+            "independence",
+            "Independence Blue Cross",
+            r"independence (bc|blue cross)\b|keystone health plan east\b|qcc insurance\b",
+            r"independence blue cross qa network [0-9a-f-]{36}",
+        ),
+        (
+            "blueshieldca",
+            "Blue Shield of California",
+            r"california physicians' service|blue shield ca\b",
+            r"blue shield ca api network [0-9a-f-]{36}",
+        ),
+        # AmeriHealth Caritas and AmeriHealth Michigan are other companies' plans
+        ("amerihealth", "AmeriHealth", r"amerihealth (?!caritas|michigan)", r"amerihealth qa network [0-9a-f-]{36}"),
+        (
+            "contracosta",
+            "Contra Costa Health Plan",
+            r"contra costa\b",
+            r"contra costa health plan network [0-9a-f-]{36}",
+        ),
+    )
 ]
 
 HEADERS_FILE = """/data/static_index.json
@@ -104,7 +121,7 @@ def insurer_of(name: str, payer: str) -> tuple[str, str, bool] | None:
     """(key, insurer name, whether the network's name is only a code) if the network belongs to one of INSURERS."""
     for key, insurer, payer_re, coded_re in INSURERS:
         coded = coded_re.fullmatch(name.strip()) is not None
-        if coded or payer_re.match(payer):
+        if coded or payer_re.match(payer or name):
             return key, insurer, coded
     return None
 
@@ -257,7 +274,7 @@ def build_static_data(
 ) -> dict[str, Any]:
     """Write every static data file under `data_dir` (the deployed site's /data) from a Parquet snapshot."""
     shutil.rmtree(data_dir / "s", ignore_errors=True)
-    version = hashlib.sha256(f"{manifest_hash}|{STATIC_FORMAT_VERSION}|{tile_cap}".encode()).hexdigest()[:12]
+    version = hashlib.sha256(f"{manifest_hash}|{STATIC_FORMAT_VERSION}|{SNAPSHOT_VERSION}|{tile_cap}".encode()).hexdigest()[:12]
     writer = _Writer(data_dir)
 
     def src(table: str) -> str:
@@ -508,8 +525,11 @@ def drop_empty_networks(plans: dict[str, Any], snapshot_dir: Path) -> dict[str, 
     }
 
 
-def group_insurers(plans: dict[str, Any]) -> dict[str, Any]:
-    """Mark the networks of INSURERS, and replace the arbitrary subsidiary CMS lists as their payer."""
+def group_insurers(plans: dict[str, Any], data_dir: Path) -> dict[str, Any]:
+    """Mark the networks of INSURERS, and replace the arbitrary subsidiary CMS lists as their payer.
+
+    Each insurer also gets its number of facilities, so the site can warn where CMS has next to nothing.
+    """
     names: dict[str, str] = {}
     networks = []
     for net in plans["networks"]:
@@ -518,7 +538,11 @@ def group_insurers(plans: dict[str, Any]) -> dict[str, Any]:
             names[key] = insurer
             net = {**net, "payer": insurer, "insurer": key, **({"coded": True} if coded else {})}
         networks.append(net)
-    return {**plans, "networks": networks, "insurers": [{"key": k, "name": n} for k, n in sorted(names.items())]}
+    insurers = [
+        {"key": k, "name": n, "facilities": sum(json.loads((data_dir / f"s/nt/{k}.json").read_text())["n"])}
+        for k, n in sorted(names.items())
+    ]
+    return {**plans, "networks": networks, "insurers": insurers}
 
 
 def build_static_dist(web_dist_dir: Path, plans_json: Path, out_dir: Path, **build_kwargs: Any) -> dict[str, Any]:
@@ -535,7 +559,7 @@ def build_static_dist(web_dist_dir: Path, plans_json: Path, out_dir: Path, **bui
     if plans_json.exists():
         # Same release version as the tiles, so the SPA can tell when its copy is out of date
         plans = drop_empty_networks(json.loads(plans_json.read_text(encoding="utf-8")), build_kwargs["snapshot_dir"])
-        plans = group_insurers(plans)
+        plans = group_insurers(plans, data_dir)
         (data_dir / "plans.json").write_bytes(_dumps({**plans, "v": summary["version"]}))
     summary["zip_places_filled"] = fill_zip_places(data_dir / "zcta.json", build_kwargs["snapshot_dir"])
     (out_dir / "_headers").write_text(HEADERS_FILE, encoding="utf-8")

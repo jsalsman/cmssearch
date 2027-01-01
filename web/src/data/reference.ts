@@ -50,6 +50,8 @@ interface PlanOption {
   insurer?: string;
 }
 
+const FEW_FACILITIES = 500;
+
 /** CMS repeats many plans and networks under one name; combine entries a visitor could not tell apart. */
 function groupByLabel(items: PlanOption[]): PlanOption[] {
   const groups = new Map<string, PlanOption>();
@@ -335,6 +337,15 @@ export class ReferenceDataStore {
     return this.plans.plans.length > 0 || this.plans.networks.length > 0;
   }
 
+  /** A warning for an insurer CMS has next to no facilities for, such as Kaiser Permanente; "" for others. */
+  insurerNote(key: string): string {
+    const insurer = this.plans.insurers?.find((i) => i.key === key);
+    // A site limited to a region has only that region's count
+    if (!insurer || this.plans.region || insurer.facilities >= FEW_FACILITIES) return "";
+    const n = insurer.facilities.toLocaleString("en-US");
+    return `CMS lists only ${n} ${insurer.name} facilities nationwide, so most may be missing here. Check with ${insurer.name}.`;
+  }
+
   /** Every network of an insurer named in a shared link. */
   insurerNetworks(key: string): { label: string; networkIds: number[] } | null {
     const found = this.groupedPlans().networks.find((n) => n.insurer === key);
@@ -399,7 +410,7 @@ export class ReferenceDataStore {
         item: {
           label: net.name,
           subtitle: net.insurer
-            ? `Any of its ${net.networkIds.length} networks`
+            ? `Any of its ${net.networkIds.length} networks${this.insurerNote(net.insurer) && " · few of its facilities listed"}`
             : net.payer
               ? `${net.payer} · Network`
               : "Provider Network",

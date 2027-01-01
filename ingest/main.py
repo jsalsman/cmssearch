@@ -24,7 +24,7 @@ from ingest.manifest import ReleaseManifest, fetch_cms_manifest, validate_manife
 from ingest.pages_deploy import deploy_static_pages
 from ingest.region import resolve_region_scope
 from ingest.sample_data import generate_sample_release
-from ingest.static_site import STATIC_FORMAT_VERSION, build_static_dist
+from ingest.static_site import SNAPSHOT_VERSION, STATIC_FORMAT_VERSION, build_static_dist
 from ingest.storage import auto_detect_state_store
 from ingest.transform import run_transform
 
@@ -114,7 +114,8 @@ def _publish_site(args: argparse.Namespace, config: IngestConfig, store: Any) ->
     manifest = _load_manifest(args, config)
     state = store.read_json(STATIC_STATE_PATH) or {}
     # The branch is part of the key, so a release previewed on another branch still deploys to production.
-    release_key = f"{manifest.manifest_hash}|format={STATIC_FORMAT_VERSION}|branch={config.pages_branch}"
+    snapshot_key = f"{manifest.manifest_hash}-v{SNAPSHOT_VERSION}"
+    release_key = f"{snapshot_key}|format={STATIC_FORMAT_VERSION}|branch={config.pages_branch}"
     if not config.force and state.get("deployed_key") == release_key:
         logger.info(
             "Static site for CMS NPD release %s (%s) is already deployed; exiting with status 0.",
@@ -123,7 +124,7 @@ def _publish_site(args: argparse.Namespace, config: IngestConfig, store: Any) ->
         )
         return 0
 
-    prefix = f"static_snapshots/{manifest.manifest_hash}"
+    prefix = f"static_snapshots/{snapshot_key}"
     old_prefix = str(state.get("snapshot_prefix") or "")
     snapshot_dir = config.work_dir / "new_snapshot"
     shutil.rmtree(snapshot_dir, ignore_errors=True)

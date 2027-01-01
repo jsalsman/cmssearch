@@ -187,6 +187,7 @@ def generate_sample_release(dest_dir: Path, release_date: str = "2026-12-02") ->
         _org("org-sf-peds", "Golden Gate Pediatrics", "prov"),
         _org("org-uw-med", "UW Medical Center - Montlake", "prov"),
         _org("org-seattle-urgent", "Emerald City Urgent Care", "prov"),
+        _org("org-seattle-urgent-2", "EMERALD CITY URGENT CARE", "prov"),
         # Inactive org (should be filtered out)
         {
             "resourceType": "Organization",
@@ -422,6 +423,10 @@ def generate_sample_release(dest_dir: Path, release_date: str = "2026-12-02") ->
         _role("role-25", "prac-21", "org-uw-med", "loc-uw-med", ["207RC0000X", "207R00000X"], True, ["net-bcbs-ppo", "net-uhc-ma", "net-medicare-all"]),
         _role("role-26", "prac-22", "org-seattle-urgent", "loc-seattle-urgent", ["207Q00000X", "207P00000X"], True, ["net-bcbs-ppo", "net-uhc-choice", "net-cigna-oap"]),
         # Inactive role (must be ignored)
+        # Another clinician of NYU, without a location: it is not a solo practice
+        {k: v for k, v in _role("role-27", "prac-13", "org-nyu", "", [], True, []).items() if k != "location"},
+        # The same clinic registered again for another site, as chains do
+        _role("role-28", "prac-01", "org-seattle-urgent-2", "loc-uw-med", ["207R00000X"], True, []),
         _role("role-inactive", "prac-01", "org-mgh", "loc-mgh-main", ["207Y00000X"], False, ["net-cigna-oap"], active=False),
     ]
 
