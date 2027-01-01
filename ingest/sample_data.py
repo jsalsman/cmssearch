@@ -185,9 +185,9 @@ def generate_sample_release(dest_dir: Path, release_date: str = "2026-12-02") ->
         _org("org-austin-derm", "Dr. Maya Patel Dermatology", "bus"),
         _org("org-ucsf", "UCSF Medical Center at Parnassus", "prov"),
         _org("org-sf-peds", "Golden Gate Pediatrics", "prov"),
+        _org("org-sf-peds-2", "GOLDEN GATE PEDIATRICS", "prov"),
         _org("org-uw-med", "UW Medical Center - Montlake", "prov"),
         _org("org-seattle-urgent", "Emerald City Urgent Care", "prov"),
-        _org("org-seattle-urgent-2", "EMERALD CITY URGENT CARE", "prov"),
         # Inactive org (should be filtered out)
         {
             "resourceType": "Organization",
@@ -422,11 +422,11 @@ def generate_sample_release(dest_dir: Path, release_date: str = "2026-12-02") ->
         # Seattle
         _role("role-25", "prac-21", "org-uw-med", "loc-uw-med", ["207RC0000X", "207R00000X"], True, ["net-bcbs-ppo", "net-uhc-ma", "net-medicare-all"]),
         _role("role-26", "prac-22", "org-seattle-urgent", "loc-seattle-urgent", ["207Q00000X", "207P00000X"], True, ["net-bcbs-ppo", "net-uhc-choice", "net-cigna-oap"]),
-        # Inactive role (must be ignored)
         # Another clinician of NYU, without a location: it is not a solo practice
         {k: v for k, v in _role("role-27", "prac-13", "org-nyu", "", [], True, []).items() if k != "location"},
-        # The same clinic registered again for another site, as chains do
-        _role("role-28", "prac-01", "org-seattle-urgent-2", "loc-uw-med", ["207R00000X"], True, []),
+        # The same clinic registered again for another site, as chains do; that site is listed under UCSF
+        _role("role-28", "prac-01", "org-sf-peds-2", "loc-ucsf-main", ["207R00000X"], True, []),
+        # Inactive role (must be ignored)
         _role("role-inactive", "prac-01", "org-mgh", "loc-mgh-main", ["207Y00000X"], False, ["net-cigna-oap"], active=False),
     ]
 
@@ -445,7 +445,7 @@ def generate_sample_release(dest_dir: Path, release_date: str = "2026-12-02") ->
             "id": "aff-bwh-medicare",
             "active": True,
             "participatingOrganization": {"reference": "Organization/org-bwh"},
-            # Omitted location -> should roll up to all locations managed by org-bwh
+            # Omitted location -> should roll up to all locations of org-bwh
             "network": [
                 {"reference": "Organization/net-medicare-all"},
                 {"reference": "Organization/net-uhc-ma"},
@@ -466,6 +466,14 @@ def generate_sample_release(dest_dir: Path, release_date: str = "2026-12-02") ->
             "participatingOrganization": {"reference": "Organization/org-ucsf"},
             "location": [{"reference": "Location/loc-ucsf-main"}],
             "network": [{"reference": "Organization/net-cigna-oap"}],
+        },
+        {
+            # Applies to UCSF's location, where a clinician of this organization works
+            "resourceType": "OrganizationAffiliation",
+            "id": "aff-sf-peds-hmo",
+            "active": True,
+            "participatingOrganization": {"reference": "Organization/org-sf-peds-2"},
+            "network": [{"reference": "Organization/net-bcbs-hmo"}],
         },
         {
             "resourceType": "OrganizationAffiliation",
