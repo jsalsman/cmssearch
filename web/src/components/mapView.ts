@@ -1,6 +1,7 @@
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import type { DensityPoint, LocationPin } from "../types";
+import { layoutPins, PACKED_RADIUS } from "./pinLayout";
 
 export const OPENFREEMAP_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty";
 
@@ -27,15 +28,57 @@ const CLUSTER_COUNT_LAYER = "facility-cluster-count";
 const POINT_LAYER = "facility-points";
 const SELECTED_RING_LAYER = "facility-selected-ring";
 
-/** Features that stand for several facilities: MapLibre clusters, or per-tile totals in wide views. */
-const IS_GROUP: maplibregl.ExpressionSpecification = ["any", ["has", "point_count"], ["has", "density"]];
+/** Nearby facilities are combined up to this zoom; above it each has its own dot. */
+const CLUSTER_MAX_ZOOM = 13;
+
+const DOT_OUTLINE = 2.2;
+const SMALL_DOT = PACKED_RADIUS - DOT_OUTLINE;
+const LARGE_DOT = 9.5;
+const RING_RADIUS = 15;
+
+/** Features that stand for several facilities: MapLibre clusters, per-tile totals in wide views, or a stack of
+ * facilities too close together to fit side by side. */
+const IS_GROUP: maplibregl.ExpressionSpecification = [
+  "any",
+  ["has", "point_count"],
+  ["has", "density"],
+  ["has", "stack"],
+];
 const GROUP_SIZE: maplibregl.ExpressionSpecification = [
   "coalesce",
   ["get", "total"],
   ["get", "density"],
+  ["get", "stack"],
   ["get", "point_count"],
   1,
 ];
+
+/** Hit tests read the offset back as a string, which cannot be used and is not needed. */
+const DOT_OFFSET: maplibregl.ExpressionSpecification = [
+  "case",
+  ["==", ["typeof", ["get", "offset"]], "string"],
+  ["literal", [0, 0]],
+  ["array", "number", 2, ["get", "offset"]],
+];
+
+/** A circle as a map icon. Unlike circle layers, icons can be offset in pixels one by one. */
+function circleIcon(radius: number, fill: string, outline: number, stroke: string): [ImageData, { pixelRatio: number }] {
+  const pixelRatio = Math.max(2, Math.ceil(window.devicePixelRatio || 1));
+  const size = Math.ceil(2 * (radius + outline) + 2) * pixelRatio;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext("2d")!;
+  ctx.beginPath();
+  ctx.arc(size / 2, size / 2, radius * pixelRatio, 0, 2 * Math.PI);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(size / 2, size / 2, (radius + outline / 2) * pixelRatio, 0, 2 * Math.PI);
+  ctx.lineWidth = outline * pixelRatio;
+  ctx.strokeStyle = stroke;
+  ctx.stroke();
+  return [ctx.getImageData(0, 0, size, size), { pixelRatio }];
+}
 
 function wrapLon(lon: number): number {
   let wrapped = ((lon + 180) % 360 + 360) % 360 - 180;
@@ -49,6 +92,9 @@ export class MapView {
   private ready = false;
   private initialSettledEmitted = false;
   private pendingPins: { pins: LocationPin[]; density?: DensityPoint[] } | null = null;
+  private pins: LocationPin[] | null = null;
+  private offsets = new Map<number, [number, number]>();
+  private layoutCamera = "";
   private selectedId: number | null = null;
   private hoverPopup: maplibregl.Popup;
   private pickerPopup: maplibregl.Popup | null = null;
@@ -113,6 +159,11 @@ export class MapView {
       }
     });
 
+    // Dots are kept apart for one view: zooming, rotating and tilting change how far apart their positions are
+    this.map.on("moveend", () => {
+      if (this.pins && this.camera() !== this.layoutCamera) this.drawPins(this.pins);
+    });
+
     this.map.on("moveend", (ev) => {
       const data = ev as { programmatic?: boolean; skipRefresh?: boolean };
       if (this.debounceTimer !== null) {
@@ -136,10 +187,19 @@ export class MapView {
       type: "geojson",
       data: { type: "FeatureCollection", features: [] },
       cluster: true,
-      clusterMaxZoom: 13,
+      clusterMaxZoom: CLUSTER_MAX_ZOOM,
       clusterRadius: 48,
-      clusterProperties: { total: ["+", ["coalesce", ["get", "density"], 1]] },
+      clusterProperties: { total: ["+", ["coalesce", ["get", "density"], ["get", "stack"], 1]] },
     });
+
+    for (const [type, color] of [
+      ["organization", "#0d6e6e"],
+      ["individual", "#c25934"],
+    ]) {
+      this.map.addImage(`${type}-small`, ...circleIcon(SMALL_DOT, color, DOT_OUTLINE, "#ffffff"));
+      this.map.addImage(`${type}-large`, ...circleIcon(LARGE_DOT, color, DOT_OUTLINE, "#ffffff"));
+    }
+    this.map.addImage("selected-ring", ...circleIcon(RING_RADIUS, "rgba(13, 110, 110, 0.22)", 2, "#0d6e6e"));
 
     this.map.addLayer({
       id: CLUSTER_LAYER,
@@ -196,38 +256,28 @@ export class MapView {
 
     this.map.addLayer({
       id: SELECTED_RING_LAYER,
-      type: "circle",
+      type: "symbol",
       source: SOURCE_ID,
-      filter: ["all", ["!", ["has", "point_count"]], ["==", ["get", "id"], -1]],
-      paint: {
-        "circle-radius": 15,
-        "circle-color": "rgba(13, 110, 110, 0.22)",
-        "circle-stroke-width": 2,
-        "circle-stroke-color": "#0d6e6e",
+      filter: ["==", ["get", "id"], -1],
+      layout: {
+        "icon-image": "selected-ring",
+        "icon-size": ["case", ["has", "stack"], 1.6, 1],
+        "icon-offset": DOT_OFFSET,
+        "icon-allow-overlap": true,
+        "icon-ignore-placement": true,
       },
     });
 
     this.map.addLayer({
       id: POINT_LAYER,
-      type: "circle",
+      type: "symbol",
       source: SOURCE_ID,
       filter: ["!", IS_GROUP],
-      paint: {
-        "circle-color": [
-          "match",
-          ["get", "provider_type"],
-          "individual",
-          "#c25934",
-          "#0d6e6e",
-        ],
-        "circle-radius": [
-          "case",
-          [">=", ["get", "practitioner_count"], 3],
-          9.5,
-          7.5,
-        ],
-        "circle-stroke-width": 2.2,
-        "circle-stroke-color": "#ffffff",
+      layout: {
+        "icon-image": ["get", "icon"],
+        "icon-offset": DOT_OFFSET,
+        "icon-allow-overlap": true,
+        "icon-ignore-placement": true,
       },
     });
 
@@ -243,15 +293,16 @@ export class MapView {
       if (!source) return;
 
       try {
-        // A lone per-tile total is not a cluster and has no expansion zoom; step in until listings load
+        // A lone per-tile total or a stack is not a cluster and has no expansion zoom; step in until it opens up
         const zoom = Number.isFinite(clusterId)
           ? await source.getClusterExpansionZoom(clusterId)
           : this.map.getZoom() + 2;
+        const maxZoom = feature.properties?.stack ? 17 : 16;
         const [lon, lat] = feature.geometry.coordinates;
         this.map.easeTo(
           {
             center: [lon, lat],
-            zoom: Math.min(zoom + 0.5, 16),
+            zoom: Math.min(zoom + 0.5, maxZoom),
             duration: 450,
           },
           { programmatic: true },
@@ -263,7 +314,7 @@ export class MapView {
 
     // Click individual facility pin (or show co-located facility picker when multiple pins overlap)
     this.map.on("click", POINT_LAYER, (e) => {
-      const features = e.features ?? [];
+      const features = this.dotsAt(e);
       if (features.length === 0) return;
 
       const unique = new Map<number, { name: string; spec: string; coords: [number, number] }>();
@@ -274,7 +325,7 @@ export class MapView {
         unique.set(id, {
           name: String(f.properties?.name ?? ""),
           spec: [f.properties?.org_name, f.properties?.primary_specialty].filter(Boolean).join(" · "),
-          coords: [f.geometry.coordinates[0], f.geometry.coordinates[1]],
+          coords: this.dotLngLat(f),
         });
       }
 
@@ -344,14 +395,17 @@ export class MapView {
     });
 
     this.map.on("mousemove", POINT_LAYER, (e) => {
-      this.map.getCanvas().style.cursor = "pointer";
-      const feature = e.features?.[0];
-      if (!feature || feature.geometry.type !== "Point") return;
-      const [lon, lat] = feature.geometry.coordinates;
+      const features = this.dotsAt(e);
+      const feature = features[0];
+      this.map.getCanvas().style.cursor = feature ? "pointer" : "";
+      if (!feature) {
+        this.hoverPopup.remove();
+        return;
+      }
       const props = feature.properties ?? {};
       const pracCount = Number(props.practitioner_count ?? 0);
       const spec = String(props.primary_specialty ?? "");
-      const extraCount = (e.features?.length ?? 1) - 1;
+      const extraCount = features.length - 1;
       const subtitle = [
         String(props.org_name ?? ""),
         spec,
@@ -373,12 +427,36 @@ export class MapView {
         wrap.appendChild(sub);
       }
 
-      this.hoverPopup.setLngLat([lon, lat]).setDOMContent(wrap).addTo(this.map);
+      this.hoverPopup.setLngLat(this.dotLngLat(feature)).setDOMContent(wrap).addTo(this.map);
     });
 
     this.map.on("mouseleave", POINT_LAYER, () => {
       this.map.getCanvas().style.cursor = "";
       this.hoverPopup.remove();
+    });
+  }
+
+  /** Where a dot is on the screen, which differs from its real position when others are too close. */
+  private dotPoint(feature: maplibregl.MapGeoJSONFeature): maplibregl.Point {
+    const [lon, lat] = (feature.geometry as GeoJSON.Point).coordinates;
+    const [dx, dy] = this.offsets.get(Number(feature.properties?.id)) ?? [0, 0];
+    const point = this.map.project([lon, lat]);
+    const scale = this.iconScale(point.y);
+    return point.add(new maplibregl.Point(dx * scale, dy * scale));
+  }
+
+  private dotLngLat(feature: maplibregl.MapGeoJSONFeature): [number, number] {
+    const { lng, lat } = this.map.unproject(this.dotPoint(feature));
+    return [lng, lat];
+  }
+
+  /** Dots under the pointer. MapLibre matches the square around an icon, which reaches into the next dot. */
+  private dotsAt(e: maplibregl.MapLayerMouseEvent): maplibregl.MapGeoJSONFeature[] {
+    return (e.features ?? []).filter((f) => {
+      if (f.geometry.type !== "Point") return false;
+      const radius = String(f.properties?.icon).endsWith("-large") ? LARGE_DOT : SMALL_DOT;
+      const point = this.dotPoint(f);
+      return point.dist(e.point) <= (radius + DOT_OUTLINE) * this.iconScale(point.y);
     });
   }
 
@@ -429,6 +507,7 @@ export class MapView {
     if (!source) return;
 
     if (density) {
+      this.pins = null;
       source.setData({
         type: "FeatureCollection",
         features: density.map((d) => ({
@@ -440,26 +519,84 @@ export class MapView {
       return;
     }
 
+    this.pins = pins;
+    this.drawPins(pins);
+    this.applySelectedFilter();
+  }
+
+  /** Below the zoom where dots appear, lay them out for that zoom, so that they are ready when it is reached. */
+  private currentLayoutZoom(): number {
+    return Math.max(CLUSTER_MAX_ZOOM + 1, this.map.getZoom());
+  }
+
+  /** What the distances between dots on the screen depend on; in a tilted view, that includes the center. */
+  private camera(): string {
+    const pitch = this.map.getPitch();
+    const { lng, lat } = this.map.getCenter();
+    const parts = [this.currentLayoutZoom(), this.map.getBearing(), pitch, ...(pitch > 0 ? [lng, lat] : [])];
+    return parts.map((n) => n.toFixed(5)).join();
+  }
+
+  /** How much MapLibre enlarges icons at this height on the screen; nearer ones are larger in a tilted view. */
+  private iconScale(y: number): number {
+    const halfHeight = this.map.getContainer().clientHeight / 2;
+    const cameraDistance = halfHeight / Math.tan((this.map.getVerticalFieldOfView() * Math.PI) / 360);
+    const tilt = Math.tan((this.map.getPitch() * Math.PI) / 180);
+    return Math.max(0.5, 1 + (0.5 * tilt * (y - halfHeight)) / cameraDistance);
+  }
+
+  private drawPins(pins: LocationPin[]): void {
+    const source = this.map.getSource(SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
+    if (!source) return;
+    const isLarge = (pin: LocationPin): boolean => pin.practitioner_count >= 3;
+    this.layoutCamera = this.camera();
+    const zoom = this.currentLayoutZoom();
+    const scale = 2 ** (zoom - this.map.getZoom());
+    const { offsets, stacks } = layoutPins(
+      pins.map((pin) => {
+        const { x, y } = this.map.project([pin.lon, pin.lat]);
+        return {
+          id: pin.id,
+          lat: pin.lat,
+          lon: pin.lon,
+          x: x * scale,
+          y: y * scale,
+          radius: (isLarge(pin) ? LARGE_DOT : SMALL_DOT) + DOT_OUTLINE,
+          scale: this.iconScale(y),
+        };
+      }),
+      zoom,
+    );
+    this.offsets = offsets;
+    const byId = new Map(pins.map((pin) => [pin.id, pin]));
+    const stacked = new Set(stacks.flat());
+
+    const point = (pin: LocationPin, properties: Record<string, unknown>): GeoJSON.Feature => ({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [pin.lon, pin.lat] },
+      properties,
+    });
     source.setData({
       type: "FeatureCollection",
-      features: pins.map((pin) => ({
-        type: "Feature",
-        geometry: {
-          type: "Point",
-          coordinates: [pin.lon, pin.lat],
-        },
-        properties: {
-          id: pin.id,
-          name: pin.name,
-          org_name: pin.org_name && pin.org_name !== pin.name ? pin.org_name : "",
-          provider_type: pin.provider_type,
-          practitioner_count: pin.practitioner_count,
-          primary_specialty: pin.primary_specialty,
-          accepting_new_patients: pin.accepting_new_patients ? 1 : 0,
-        },
-      })),
+      features: [
+        ...stacks.map((ids) =>
+          point(byId.get(ids[0])!, { stack: ids.length, ids: `,${ids.join(",")},`, offset: [0, 0] }),
+        ),
+        ...pins
+          .filter((pin) => !stacked.has(pin.id))
+          .map((pin) =>
+            point(pin, {
+              id: pin.id,
+              name: pin.name,
+              org_name: pin.org_name && pin.org_name !== pin.name ? pin.org_name : "",
+              practitioner_count: pin.practitioner_count,
+              primary_specialty: pin.primary_specialty,
+              icon: `${pin.provider_type}-${isLarge(pin) && !offsets.has(pin.id) ? "large" : "small"}`,
+              offset: offsets.get(pin.id) ?? [0, 0],
+            }),
+          ),
+      ],
     });
-    this.applySelectedFilter();
   }
 
   public setSelectedId(locationId: number | null): void {
@@ -472,7 +609,11 @@ export class MapView {
     this.map.setFilter(SELECTED_RING_LAYER, [
       "all",
       ["!", ["has", "point_count"]],
-      ["==", ["get", "id"], this.selectedId ?? -1],
+      [
+        "any",
+        ["==", ["get", "id"], this.selectedId ?? -1],
+        ["in", `,${this.selectedId ?? -1},`, ["coalesce", ["get", "ids"], ""]],
+      ],
     ]);
   }
 
