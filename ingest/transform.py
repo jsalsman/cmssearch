@@ -84,7 +84,9 @@ def _extract_nucc_codes(codeable_concepts: Any) -> list[str]:
 # Words in an organization's name that rule out a solo practice, even if CMS lists only one clinician for it.
 NOT_A_SOLO_PRACTICE = (
     r"\b(PHARMAC[A-Z]*|FARMACIA|DRUGS?|HOSPITALS?|HOSPICE|MEDICAL CENTER|SURGERY CENTER|HEALTH SYSTEM"
-    r"|HOME ?CARE|HOME HEALTH[A-Z]*|AMBULANCE|FIRE DEP[A-Z]*)\b"
+    r"|HOME ?CARE|HOME HEALTH[A-Z]*|ASSISTED LIVING|NURSING HOME|SKILLED NURSING|AMBULANCE|TRANSPORT(ATION)?"
+    r"|FIRE DEP[A-Z]*|SCHOOL DISTRICT|URGENT CARE|MULTI ?SPECIALTY|IMAGING|LABORATOR(Y|IES)"
+    r"|SHOES?|SUPPL(Y|IES|IERS?)|EQUIPMENT|DME|PROSTHETICS?|ORTHOTICS?)\b"
 )
 
 
@@ -957,6 +959,16 @@ def run_transform(
             JOIN valid_locations l ON l.fhir_id = r.location_fhir_id
             JOIN practitioners p ON p.id = r.practitioner_id
             GROUP BY l.id, r.practitioner_id;
+
+            -- Every organization at a location: the one it is listed under, and those its clinicians work for there
+            CREATE TABLE location_orgs AS
+            SELECT id AS location_id, org_id FROM valid_locations WHERE org_id IS NOT NULL
+            UNION
+            SELECT l.id, r.org_id
+            FROM raw_roles r
+            JOIN valid_locations l ON l.fhir_id = r.location_fhir_id
+            JOIN practitioners p ON p.id = r.practitioner_id
+            WHERE r.org_id <> '';
             DROP TABLE raw_roles;
             """
         )
@@ -1007,16 +1019,17 @@ def run_transform(
                 JOIN networks n ON n.fhir_id = oa.network_fhir_id
                 WHERE oa.location_fhir_id <> ''
                 UNION ALL
-                -- From OrganizationAffiliation without explicit location (applies to org's locations)
-                SELECT l.id AS location_id, n.id AS network_id
+                -- From OrganizationAffiliation without explicit location (applies wherever the org is)
+                SELECT lo.location_id, n.id AS network_id
                 FROM raw_org_affiliations oa
-                JOIN valid_locations l ON l.org_id = oa.participating_org_id
+                JOIN location_orgs lo ON lo.org_id = oa.participating_org_id
                 JOIN networks n ON n.fhir_id = oa.network_fhir_id
                 WHERE oa.location_fhir_id = ''
             );
             DROP TABLE raw_role_networks;
             DROP TABLE raw_prac_networks;
             DROP TABLE raw_org_affiliations;
+            DROP TABLE location_orgs;
             """
         )
 

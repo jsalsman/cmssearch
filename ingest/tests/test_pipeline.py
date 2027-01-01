@@ -470,10 +470,53 @@ def test_individual_listings_are_solo_practices(site_env: Path, tmp_path: Path) 
     assert found["loc-austin-derm"] == "individual"
     assert found["loc-chelsea-bh"] == found["loc-brookline-bh"] == "individual"  # one clinician with two offices
     assert found["loc-nyu-tisch"] == "organization"  # has another clinician, listed without a location
-    assert found["loc-seattle-urgent"] == "organization"  # same name as another organization in the state
+    assert found["loc-sf-peds"] == "organization"  # same name as another organization in the state
+    assert found["loc-seattle-urgent"] == "organization"  # urgent care
     assert found["loc-gw-hosp"] == "organization"  # a hospital, even if CMS lists one clinician
     several = duckdb.sql(f"SELECT DISTINCT provider_type FROM '{path}' WHERE practitioner_count <> 1").fetchall()
     assert several == [("organization",)]
+
+
+def test_organization_networks_apply_where_its_clinicians_work(site_env: Path, tmp_path: Path) -> None:
+    """CMS gives some networks, such as Medi-Cal, only per organization, and a location is listed under just one."""
+    import duckdb
+
+    assert run_pipeline(parse_args(["--sample", "--skip-pages-deploy"])) == 0
+    state = json.loads((tmp_path / "state" / "state" / "static_site.json").read_text())
+    path = tmp_path / "state" / state["snapshot_prefix"]
+    found = duckdb.sql(
+        f"""
+        SELECT l.fhir_id FROM '{path}/location_networks.parquet' ln
+        JOIN '{path}/locations.parquet' l ON l.id = ln.location_id
+        JOIN '{path}/networks.parquet' n ON n.id = ln.network_id
+        WHERE n.fhir_id = 'net-bcbs-hmo'
+        """
+    ).fetchall()
+    locations = {row[0] for row in found}
+    assert "loc-ucsf-main" in locations  # listed under UCSF
+    assert "loc-sf-peds" not in locations  # another organization with the same name
+
+
+@pytest.mark.parametrize(
+    ("name", "solo"),
+    [
+        ("BONSALLS SHOES INC", False),
+        ("KIDS KORNER MEDICAL SUPPLY", False),
+        ("GOLDEN STATE URGENT CARE PROVIDERS", False),
+        ("SOUTH VALLEY MULTI SPECIALTY MEDICAL GROUP INC", False),
+        ("TEXAS MULTISPECIALTY CLINICS", False),
+        ("CHERRY CREEK TRANSPORTATION LLC", False),
+        ("WENDY WONG DDS", True),
+        ("SARIEH MEDICAL GROUP INC", True),
+        ("CORNER OPTICAL", True),
+    ],
+)
+def test_names_that_rule_out_a_solo_practice(name: str, solo: bool) -> None:
+    import duckdb
+
+    from ingest.transform import NOT_A_SOLO_PRACTICE
+
+    assert duckdb.execute("SELECT NOT REGEXP_MATCHES(?, ?)", [name, NOT_A_SOLO_PRACTICE]).fetchone() == (solo,)
 
 
 def test_roles_without_a_location_still_count_for_the_organization(monkeypatch: pytest.MonkeyPatch) -> None:

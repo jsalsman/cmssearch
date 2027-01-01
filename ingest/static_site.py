@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 STATIC_FORMAT_VERSION = 3
 
 # Bump when the transform puts different data in the snapshot, so an unchanged CMS release is processed again.
-SNAPSHOT_VERSION = 2
+SNAPSHOT_VERSION = 3
 
 # Snapshot tables this builder reads; the transform exports exactly these.
 SNAPSHOT_TABLES = [
