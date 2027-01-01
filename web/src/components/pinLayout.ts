@@ -8,12 +8,17 @@ export interface LayoutPin {
   id: number;
   lat: number;
   lon: number;
-  /** Outer radius of its dot in pixels, outline included. */
+  /** Position on the screen in pixels. */
+  x: number;
+  y: number;
+  /** Outer radius of its dot in pixels, outline included, before scaling. */
   radius: number;
+  /** How much larger dots are drawn at this position: 1, except in a tilted view. */
+  scale: number;
 }
 
 export interface PinLayout {
-  /** Pixel offset (x right, y down) of every listing that is not drawn at its real position. */
+  /** Pixel offset (x right, y down), before scaling, of every listing that is not drawn at its real position. */
   offsets: Map<number, [number, number]>;
   /** Listings that would end up too far away at this zoom; each list is one numbered circle, at its first listing. */
   stacks: number[][];
@@ -29,7 +34,7 @@ const STACK_RADIUS = 23;
 const MAX_SPREAD_METERS = 90;
 const UNLIMITED_ZOOM = 17;
 const LATTICE_RINGS = 48;
-const CELL = 2 * STACK_RADIUS + GAP;
+const CELL = 48;
 
 /** Points of a hexagonal grid, nearest to the center first. */
 const LATTICE: [number, number][] = (() => {
@@ -54,13 +59,16 @@ interface Group {
   pins: LayoutPin[];
   x: number;
   y: number;
+  scale: number;
 }
 
 /** Dots already placed, looked up by position. */
 class Placed {
   private cells = new Map<string, Dot[]>();
+  private maxRadius = 0;
 
   public add(dot: Dot): void {
+    this.maxRadius = Math.max(this.maxRadius, dot.radius);
     const key = `${Math.floor(dot.x / CELL)},${Math.floor(dot.y / CELL)}`;
     const cell = this.cells.get(key);
     if (cell) cell.push(dot);
@@ -69,10 +77,9 @@ class Placed {
 
   /** Dots that a circle at this position would touch. */
   public *touching(x: number, y: number, radius: number): Generator<Dot> {
-    const cx = Math.floor(x / CELL);
-    const cy = Math.floor(y / CELL);
-    for (let i = cx - 1; i <= cx + 1; i++) {
-      for (let j = cy - 1; j <= cy + 1; j++) {
+    const reach = radius + this.maxRadius + GAP;
+    for (let i = Math.floor((x - reach) / CELL); i <= Math.floor((x + reach) / CELL); i++) {
+      for (let j = Math.floor((y - reach) / CELL); j <= Math.floor((y + reach) / CELL); j++) {
         for (const dot of this.cells.get(`${i},${j}`) ?? []) {
           if (Math.hypot(dot.x - x, dot.y - y) < dot.radius + radius + GAP - 0.01) yield dot;
         }
@@ -80,13 +87,16 @@ class Placed {
     }
   }
 
-  public isFree(x: number, y: number, radius = PACKED_RADIUS): boolean {
+  public isFree(x: number, y: number, radius: number): boolean {
     return Boolean(this.touching(x, y, radius).next().done);
   }
 }
 
-/** Offsets for `count` dots around (x, y) that touch nothing placed so far, or null if they do not fit. */
-function pack(count: number, x: number, y: number, maxSpread: number, placed: Placed): [number, number][] | null {
+/** Offsets before scaling for a group's dots, touching nothing placed so far, or null if they do not fit. */
+function pack({ pins, x, y, scale }: Group, maxSpread: number, placed: Placed): [number, number][] | null {
+  const count = pins.length;
+  const fits = ([px, py]: [number, number]): boolean =>
+    placed.isFree(x + px * scale, y + py * scale, PACKED_RADIUS * scale);
   // Without neighbors, center the group as a whole on its point
   const compact = LATTICE.slice(0, count);
   const mx = compact.reduce((sum, p) => sum + p[0], 0) / count;
@@ -94,43 +104,39 @@ function pack(count: number, x: number, y: number, maxSpread: number, placed: Pl
   const centered = compact.map(([px, py]): [number, number] => [px - mx, py - my]);
   if (
     count <= LATTICE.length &&
-    centered.every(([px, py]) => Math.hypot(px, py) <= maxSpread && placed.isFree(x + px, y + py))
+    centered.every((spot) => Math.hypot(...spot) <= maxSpread && fits(spot))
   ) {
     return centered;
   }
   const found: [number, number][] = [];
-  for (const [px, py] of LATTICE) {
-    if (Math.hypot(px, py) > maxSpread) return null;
-    if (placed.isFree(x + px, y + py)) found.push([px, py]);
+  for (const spot of LATTICE) {
+    if (Math.hypot(...spot) > maxSpread) return null;
+    if (fits(spot)) found.push(spot);
     if (found.length === count) return found;
   }
   return null;
 }
 
-export function layoutPins(pins: LayoutPin[], zoom: number): PinLayout {
-  const world = 512 * 2 ** zoom;
-  const project = (pin: LayoutPin): { x: number; y: number } => {
-    const sin = Math.sin((Math.max(-85, Math.min(85, pin.lat)) * Math.PI) / 180);
-    return {
-      x: ((pin.lon + 180) / 360) * world,
-      y: (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * world,
-    };
-  };
+/** MapLibre scales circles fully with the distance from the camera, and icons by half as much. */
+function stackRadius(group: Group): number {
+  return STACK_RADIUS * (2 * group.scale - 1);
+}
 
+export function layoutPins(pins: LayoutPin[], zoom: number): PinLayout {
   // In a fixed order, so that dots keep their places when the map moves
   const groups = new Map<string, Group>();
   for (const pin of [...pins].sort((a, b) => a.id - b.id)) {
     const key = `${pin.lat.toFixed(5)},${pin.lon.toFixed(5)}`; // about 1 m
     const group = groups.get(key);
     if (group) group.pins.push(pin);
-    else groups.set(key, { pins: [pin], ...project(pin) });
+    else groups.set(key, { pins: [pin], x: pin.x, y: pin.y, scale: pin.scale });
   }
 
   const placed = new Placed();
   const toMove: Group[] = [];
   for (const group of groups.values()) {
     const { x, y } = group;
-    const { radius } = group.pins[0];
+    const radius = group.pins[0].radius * group.scale;
     if (group.pins.length === 1 && placed.isFree(x, y, radius)) placed.add({ x, y, radius, group });
     else toMove.push(group);
   }
@@ -139,20 +145,19 @@ export function layoutPins(pins: LayoutPin[], zoom: number): PinLayout {
   const layout: PinLayout = { offsets: new Map(), stacks: [] };
   const stacks: Group[] = [];
   for (const group of toMove) {
-    const metersPerPixel = (40_075_017 * Math.cos((group.pins[0].lat * Math.PI) / 180)) / world;
+    const metersPerPixel = (40_075_017 * Math.cos((group.pins[0].lat * Math.PI) / 180)) / (512 * 2 ** zoom);
     const maxSpread = zoom >= UNLIMITED_ZOOM ? Infinity : MAX_SPREAD_METERS / metersPerPixel;
-    const spots = pack(group.pins.length, group.x, group.y, maxSpread, placed);
+    const spots = pack(group, maxSpread, placed);
     if (!spots) {
       stacks.push(group);
-      placed.add({ x: group.x, y: group.y, radius: STACK_RADIUS, group });
+      placed.add({ x: group.x, y: group.y, radius: stackRadius(group), group });
       continue;
     }
     group.pins.forEach((pin, i) => {
-      const x = group.x + spots[i][0];
-      const y = group.y + spots[i][1];
-      const own = project(pin);
-      layout.offsets.set(pin.id, [x - own.x, y - own.y]);
-      placed.add({ x, y, radius: PACKED_RADIUS, group });
+      const x = group.x + spots[i][0] * group.scale;
+      const y = group.y + spots[i][1] * group.scale;
+      layout.offsets.set(pin.id, [(x - pin.x) / pin.scale, (y - pin.y) / pin.scale]);
+      placed.add({ x, y, radius: PACKED_RADIUS * group.scale, group });
     });
   }
 
@@ -162,7 +167,7 @@ export function layoutPins(pins: LayoutPin[], zoom: number): PinLayout {
     if (taken.has(stack)) continue;
     taken.add(stack);
     const members = [...stack.pins];
-    for (const { group } of placed.touching(stack.x, stack.y, STACK_RADIUS)) {
+    for (const { group } of placed.touching(stack.x, stack.y, stackRadius(stack))) {
       if (taken.has(group)) continue;
       taken.add(group);
       members.push(...group.pins);

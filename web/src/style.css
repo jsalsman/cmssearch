@@ -739,6 +739,7 @@ body {
 
 /* Hover popup */
 .map-hover-popup .maplibregl-popup-content {
+  pointer-events: none; /* it can cover the next dot */
   padding: 7px 10px;
   border-radius: var(--radius-sm);
   box-shadow: var(--shadow-md);

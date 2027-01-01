@@ -94,7 +94,7 @@ export class MapView {
   private pendingPins: { pins: LocationPin[]; density?: DensityPoint[] } | null = null;
   private pins: LocationPin[] | null = null;
   private offsets = new Map<number, [number, number]>();
-  private layoutZoom = 0;
+  private layoutCamera = "";
   private selectedId: number | null = null;
   private hoverPopup: maplibregl.Popup;
   private pickerPopup: maplibregl.Popup | null = null;
@@ -159,9 +159,9 @@ export class MapView {
       }
     });
 
-    // Dots are kept apart for one zoom level
-    this.map.on("zoomend", () => {
-      if (this.pins && Math.abs(this.currentLayoutZoom() - this.layoutZoom) > 0.01) this.drawPins(this.pins);
+    // Dots are kept apart for one view: zooming, rotating and tilting change how far apart their positions are
+    this.map.on("moveend", () => {
+      if (this.pins && this.camera() !== this.layoutCamera) this.drawPins(this.pins);
     });
 
     this.map.on("moveend", (ev) => {
@@ -440,7 +440,9 @@ export class MapView {
   private dotPoint(feature: maplibregl.MapGeoJSONFeature): maplibregl.Point {
     const [lon, lat] = (feature.geometry as GeoJSON.Point).coordinates;
     const [dx, dy] = this.offsets.get(Number(feature.properties?.id)) ?? [0, 0];
-    return this.map.project([lon, lat]).add(new maplibregl.Point(dx, dy));
+    const point = this.map.project([lon, lat]);
+    const scale = this.iconScale(point.y);
+    return point.add(new maplibregl.Point(dx * scale, dy * scale));
   }
 
   private dotLngLat(feature: maplibregl.MapGeoJSONFeature): [number, number] {
@@ -453,7 +455,8 @@ export class MapView {
     return (e.features ?? []).filter((f) => {
       if (f.geometry.type !== "Point") return false;
       const radius = String(f.properties?.icon).endsWith("-large") ? LARGE_DOT : SMALL_DOT;
-      return this.dotPoint(f).dist(e.point) <= radius + DOT_OUTLINE;
+      const point = this.dotPoint(f);
+      return point.dist(e.point) <= (radius + DOT_OUTLINE) * this.iconScale(point.y);
     });
   }
 
@@ -526,19 +529,43 @@ export class MapView {
     return Math.max(CLUSTER_MAX_ZOOM + 1, this.map.getZoom());
   }
 
+  /** What the distances between dots on the screen depend on; in a tilted view, that includes the center. */
+  private camera(): string {
+    const pitch = this.map.getPitch();
+    const { lng, lat } = this.map.getCenter();
+    const parts = [this.currentLayoutZoom(), this.map.getBearing(), pitch, ...(pitch > 0 ? [lng, lat] : [])];
+    return parts.map((n) => n.toFixed(5)).join();
+  }
+
+  /** How much MapLibre enlarges icons at this height on the screen; nearer ones are larger in a tilted view. */
+  private iconScale(y: number): number {
+    const halfHeight = this.map.getContainer().clientHeight / 2;
+    const cameraDistance = halfHeight / Math.tan((this.map.getVerticalFieldOfView() * Math.PI) / 360);
+    const tilt = Math.tan((this.map.getPitch() * Math.PI) / 180);
+    return Math.max(0.5, 1 + (0.5 * tilt * (y - halfHeight)) / cameraDistance);
+  }
+
   private drawPins(pins: LocationPin[]): void {
     const source = this.map.getSource(SOURCE_ID) as maplibregl.GeoJSONSource | undefined;
     if (!source) return;
     const isLarge = (pin: LocationPin): boolean => pin.practitioner_count >= 3;
-    this.layoutZoom = this.currentLayoutZoom();
+    this.layoutCamera = this.camera();
+    const zoom = this.currentLayoutZoom();
+    const scale = 2 ** (zoom - this.map.getZoom());
     const { offsets, stacks } = layoutPins(
-      pins.map((pin) => ({
-        id: pin.id,
-        lat: pin.lat,
-        lon: pin.lon,
-        radius: (isLarge(pin) ? LARGE_DOT : SMALL_DOT) + DOT_OUTLINE,
-      })),
-      this.layoutZoom,
+      pins.map((pin) => {
+        const { x, y } = this.map.project([pin.lon, pin.lat]);
+        return {
+          id: pin.id,
+          lat: pin.lat,
+          lon: pin.lon,
+          x: x * scale,
+          y: y * scale,
+          radius: (isLarge(pin) ? LARGE_DOT : SMALL_DOT) + DOT_OUTLINE,
+          scale: this.iconScale(y),
+        };
+      }),
+      zoom,
     );
     this.offsets = offsets;
     const byId = new Map(pins.map((pin) => [pin.id, pin]));
